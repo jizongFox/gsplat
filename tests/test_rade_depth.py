@@ -290,6 +290,27 @@ def test_rasterization_rade_matches_reference(forward, flat, packed):
 
 
 @cuda
+def test_rade_rejects_sparse_grad():
+    """The planes are PyTorch ops on the parameters: their gradients are dense."""
+    from gsplat import rasterization, rasterization_2dgs
+
+    device = torch.device("cuda:0")
+    means, quats, scales = _random_gaussians(8, device=device)
+    viewmats, Ks, width, height = _camera(device=device)
+    args = (means, quats, scales, torch.ones(8, device=device))
+    args += (torch.rand(8, 3, device=device), viewmats, Ks, width, height)
+    for fn in (rasterization, rasterization_2dgs):
+        with pytest.raises(ValueError, match="sparse_grad"):
+            fn(
+                *args,
+                packed=True,
+                sparse_grad=True,
+                render_mode="RGB+ED",
+                depth_model="rade",
+            )
+
+
+@cuda
 @pytest.mark.parametrize("channels", [3, 9, 33])
 def test_median_ids_agree_and_leave_images_unchanged(channels):
     from gsplat._helper import load_test_data

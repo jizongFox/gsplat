@@ -51,18 +51,47 @@ def rade_normals(
     Returns:
         Unit normals in each camera frame. [C, N, 3]
     """
-    R = _quat_to_rotmat(quats)  # [N, 3, 3]
+    return _normals(means, quats, scales, viewmats[:, None])
+
+
+def gaussian_depth_planes(
+    means: Tensor,  # [..., 3]
+    quats: Tensor,  # [..., 4]
+    scales: Tensor,  # [..., 3]
+    viewmats: Tensor,  # [..., 4, 4]
+) -> Tensor:
+    """Depth planes ``(a, q_x, q_y)`` of 3D Gaussians in cameras. [..., 3]
+
+    The leading dimensions broadcast: ``viewmats[:, None]`` with [N] Gaussians
+    gives [C, N]; gathered camera-Gaussian pairs give [nnz].
+    """
+    return depth_planes(
+        camera_means(means, viewmats), _normals(means, quats, scales, viewmats)
+    )
+
+
+def camera_means(
+    means: Tensor,  # [..., 3]
+    viewmats: Tensor,  # [..., 4, 4]
+) -> Tensor:
+    """Camera-space centres (leading dimensions broadcast). [..., 3]"""
+    return (viewmats[..., :3, :3] @ means[..., None])[..., 0] + viewmats[..., :3, 3]
+
+
+def _normals(means, quats, scales, viewmats):
+    """`rade_normals` with broadcasting leading dimensions."""
+    R = _quat_to_rotmat(quats)  # [..., 3, 3]
     # Sigma^-1 = R diag(1 / s^2) R^T; only the direction of Sigma^-1 mu is used,
     # so the scales are normalised by the smallest one. Not detached: its ratio
     # to itself is 1 with a zero gradient, while a constant would give the
     # shortest axis of a flat Gaussian a gradient of -2 / s_min that cancels.
     inv_sq = (scales.min(dim=-1, keepdim=True).values / scales) ** 2
-    rot = viewmats[:, :3, :3]  # [C, 3, 3]
-    centres = -torch.einsum("cji,cj->ci", rot, viewmats[:, :3, 3])  # [C, 3]
-    rel = means[None] - centres[:, None]  # [C, N, 3], world frame
-    local = torch.einsum("nji,cnj->cni", R, rel) * inv_sq
-    world = torch.einsum("nij,cnj->cni", R, local)  # Sigma^-1 (mu - centre)
-    m = torch.einsum("cij,cnj->cni", rot, world)  # Sigma_cam^-1 mu_cam
+    rot = viewmats[..., :3, :3]
+    centres = -(rot.transpose(-1, -2) @ viewmats[..., :3, 3:])[..., 0]
+    rel = means - centres  # world frame
+    local = (R.transpose(-1, -2) @ rel[..., None])[..., 0] * inv_sq
+    world = (R @ local[..., None])[..., 0]  # Sigma^-1 (mu - centre)
+    m = (rot @ world[..., None])[..., 0]  # Sigma_cam^-1 mu_cam
     return -F.normalize(m, dim=-1)
 
 

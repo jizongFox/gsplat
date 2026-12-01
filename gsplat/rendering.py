@@ -281,10 +281,13 @@ def rasterization(
         or camera_model != "pinhole"
         or covars is not None
         or distributed
+        or sparse_grad
     ):
+        # the planes are PyTorch ops on means, quats and scales, whose
+        # gradients are dense
         raise ValueError(
             'depth_model="rade" needs a depth render_mode, the pinhole camera, '
-            "quats and scales, and no distributed mode"
+            "quats and scales, and no distributed mode or sparse_grad"
         )
 
     def reshape_view(C: int, world_view: torch.Tensor, N_world: list) -> torch.Tensor:
@@ -526,15 +529,15 @@ def rasterization(
     # Rasterize to pixels
     if depth_model == "rade":
         # per-Gaussian depth planes (a, q_x, q_y) in place of the centre z
-        means_cam = (
-            torch.einsum("cij,nj->cni", viewmats[:, :3, :3], means)
-            + viewmats[:, None, :3, 3]
-        )
-        planes = rade.depth_planes(
-            means_cam, rade.rade_normals(means, quats, scales, viewmats)
-        )  # [C, N, 3]
-        if packed:
-            planes = planes[camera_ids, gaussian_ids]  # [nnz, 3]
+        if packed:  # visible camera-Gaussian pairs only, [nnz, 3]
+            planes = rade.gaussian_depth_planes(
+                means[gaussian_ids],
+                quats[gaussian_ids],
+                scales[gaussian_ids],
+                viewmats[camera_ids],
+            )
+        else:  # [C, N, 3]
+            planes = rade.gaussian_depth_planes(means, quats, scales, viewmats[:, None])
         depth_colors = planes
     else:
         depth_colors = depths[..., None]
@@ -1263,8 +1266,9 @@ def rasterization_2dgs(
         ], f"distloss requires depth rendering, render_mode should be D, ED, RGB+D, RGB+ED, but got {render_mode}"
     if depth_model not in ("center", "rade"):
         raise ValueError(f"Unknown depth_model: {depth_model!r}")
-    if depth_model == "rade" and render_mode == "RGB":
-        raise ValueError('depth_model="rade" needs a depth render_mode')
+    if depth_model == "rade" and (render_mode == "RGB" or sparse_grad):
+        # the planes are PyTorch ops on means, whose gradients are dense
+        raise ValueError('depth_model="rade" needs a depth render_mode, no sparse_grad')
 
     if sh_degree is None:
         # treat colors as post-activation values
@@ -1367,12 +1371,10 @@ def rasterization_2dgs(
         # per-surfel depth planes (a, q_x, q_y) before the centre z. The kernel
         # reads the last channel as the depth of the distortion and of its own
         # median, so zeros pad the channels to a supported count before it.
-        means_cam = (
-            torch.einsum("cij,nj->cni", viewmats[:, :3, :3], means)
-            + viewmats[:, None, :3, 3]
-        )
-        if packed:
-            means_cam = means_cam[camera_ids, gaussian_ids]
+        if packed:  # visible camera-surfel pairs only, [nnz, 3]
+            means_cam = rade.camera_means(means[gaussian_ids], viewmats[camera_ids])
+        else:  # [C, N, 3]
+            means_cam = rade.camera_means(means, viewmats[:, None])
         planes = rade.depth_planes(means_cam, normals)
         n_total = n_colors + 4
         n_pad = (1 << (n_total - 1).bit_length()) - n_total
