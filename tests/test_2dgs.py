@@ -1331,7 +1331,9 @@ def test_rasterization_2dgs_center_depth_unchanged():
 @pytest.mark.parametrize("packed", [False, True])
 def test_rasterization_2dgs_intersection_depth_grad_finite_difference(packed):
     """ED, D and the median of one splat over pixels it covers well (the
-    contributor and the median stay the same under the perturbation)."""
+    contributor and the median stay the same under the perturbation), with
+    respect to the splat and the intrinsics. The hit depth depends on fx, fy,
+    cx, cy only through (u, v): the third row of KWH does not involve K."""
     scene = _tilted_surfel_scene()
     with torch.no_grad():
         _, alphas, *_ = _render_tilted(scene, "RGB+ED", "intersection")
@@ -1340,8 +1342,8 @@ def test_rasterization_2dgs_intersection_depth_grad_finite_difference(packed):
     g = torch.Generator(device=device).manual_seed(0)
     w = torch.rand((3, *mask.shape), generator=g, device=device) * mask
 
-    def loss(means, quats, scales):
-        s = dict(scene, means=means, quats=quats, scales=scales)
+    def loss(means, quats, scales, Ks):
+        s = dict(scene, means=means, quats=quats, scales=scales, Ks=Ks)
         colors_ed, _, _, _, _, median, _ = _render_tilted(
             s, "RGB+ED", "intersection", packed=packed
         )
@@ -1349,14 +1351,18 @@ def test_rasterization_2dgs_intersection_depth_grad_finite_difference(packed):
         ed, d = colors_ed[0, ..., -1], colors_d[0, ..., -1]
         return (w[0] * ed).sum() + (w[1] * median[0, ..., 0]).sum() + (w[2] * d).sum()
 
-    params = [scene[k].clone().requires_grad_() for k in ("means", "quats", "scales")]
+    params = [
+        scene[k].clone().requires_grad_() for k in ("means", "quats", "scales", "Ks")
+    ]
     grads = torch.autograd.grad(loss(*params), params)
+    assert float(grads[3].abs().max()) > 0
 
-    eps = 2e-3
-    for p, grad, idx in (
-        (0, grads[0], [(0, 0), (0, 1), (0, 2)]),
-        (1, grads[1], [(0, 1), (0, 2), (0, 3)]),
-        (2, grads[2], [(0, 0), (0, 1)]),
+    for p, grad, idx, eps in (
+        (0, grads[0], [(0, 0), (0, 1), (0, 2)], 2e-3),
+        (1, grads[1], [(0, 1), (0, 2), (0, 3)], 2e-3),
+        (2, grads[2], [(0, 0), (0, 1)], 2e-3),
+        # fx, fy, cx, cy (pixels)
+        (3, grads[3], [(0, 0, 0), (0, 1, 1), (0, 0, 2), (0, 1, 2)], 5e-2),
     ):
         for i in idx:
             plus = [t.detach().clone() for t in params]
@@ -1444,9 +1450,11 @@ def test_rasterization_2dgs_depth_packed_matches_unpacked(test_data, depth_sourc
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
-def test_rasterize_to_pixels_2dgs_intersection_distloss_uses_center_depth():
-    """With distloss the intersection mode keeps the centre-depth moment, so
-    the distortion and its gradient are those of the centre mode. The splats
+@pytest.mark.parametrize("distloss", [True, False])
+def test_rasterize_to_pixels_2dgs_intersection_distortion_uses_center_depth(distloss):
+    """The intersection mode always keeps the centre-depth moment, so the
+    distortion and its gradient are those of the centre mode, with or without
+    the distloss flag. The splats
     are tilted but every hit is in front of the camera, so both modes blend the
     same surfels."""
     from gsplat.cuda._wrapper import (
@@ -1493,7 +1501,7 @@ def test_rasterize_to_pixels_2dgs_intersection_distloss_uses_center_depth():
             offsets,
             flatten_ids,
             backgrounds=torch.rand((2, 4), device=device),
-            distloss=True,
+            distloss=distloss,
             depth_source=depth_source,
             depth_channel=-1,
         )

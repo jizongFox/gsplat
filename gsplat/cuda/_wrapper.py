@@ -2397,10 +2397,6 @@ def rasterize_to_pixels_2dgs(
             camera depth. None: `colors` carry no depth channel, and the centre
             mode reads the last channel (the previous behaviour).
 
-    With depth_source "intersection", the gradient of the rendered distortion is
-    only propagated with `distloss=True`, which keeps the centre-depth moment
-    for the backward.
-
     Returns:
         A tuple:
 
@@ -2644,8 +2640,8 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
             intersection,
             composite_depth,
             # the depth channel then holds hit depths; the distortion backward
-            # needs the centre moment
-            intersection and distloss,
+            # needs the centre moment, whether or not distloss is set
+            intersection,
         )
 
         ctx.save_for_backward(

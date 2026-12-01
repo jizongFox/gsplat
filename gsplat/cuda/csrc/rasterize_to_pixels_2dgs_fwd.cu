@@ -427,8 +427,9 @@ call_kernel_with_dim(
         {C, image_height, image_width, 1},
         means2d.options().dtype(torch::kFloat32)
     );
-    // sum(T_i alpha_i z_center_i), only where the backward needs it apart from
-    // the composited depth channel (see rasterize_to_pixels_2dgs)
+    // sum(T_i alpha_i z_center_i) for the distortion backward, which cannot read
+    // it from a depth channel holding hit depths: rasterize_to_pixels_2dgs keeps
+    // it in every intersection-mode call
     torch::Tensor render_center_depth = torch::empty(
         {keep_center_depth ? C : 0, image_height, image_width, 1},
         means2d.options().dtype(torch::kFloat32)
