@@ -125,7 +125,8 @@ __global__ void __launch_bounds__(subtile_fwd::THREADS)
         const int32_t *__restrict__ flatten_ids,
         S *__restrict__ render_colors,
         S *__restrict__ render_alphas,
-        int32_t *__restrict__ last_ids
+        int32_t *__restrict__ last_ids,
+        int32_t *__restrict__ median_ids // or nullptr
     ) {
     using namespace subtile_fwd;
     constexpr bool STAGED = COLOR_DIM <= MAX_STAGE_DIM;
@@ -146,6 +147,9 @@ __global__ void __launch_bounds__(subtile_fwd::THREADS)
     render_colors += camera_id * image_height * image_width * COLOR_DIM;
     render_alphas += camera_id * image_height * image_width;
     last_ids += camera_id * image_height * image_width;
+    if (median_ids != nullptr) {
+        median_ids += camera_id * image_height * image_width;
+    }
     if (backgrounds != nullptr) {
         backgrounds += camera_id * COLOR_DIM;
     }
@@ -170,6 +174,9 @@ __global__ void __launch_bounds__(subtile_fwd::THREADS)
             }
             render_alphas[pix_id] = 0.0f;
             last_ids[pix_id] = 0;
+            if (median_ids != nullptr) {
+                median_ids[pix_id] = 0;
+            }
         }
         return;
     }
@@ -193,6 +200,7 @@ __global__ void __launch_bounds__(subtile_fwd::THREADS)
     const S tile_y0 = (S)(tile_row * TILE);
     S T = 1.0f;
     uint32_t cur_idx = 0;
+    uint32_t median_idx = 0;
     S pix_out[COLOR_DIM] = {0.f};
     for (uint32_t b = 0; b < num_batches; ++b) {
         if (__syncthreads_count(done) >= THREADS) {
@@ -257,6 +265,9 @@ __global__ void __launch_bounds__(subtile_fwd::THREADS)
                 }
             }
             cur_idx = batch_start + t;
+            if (T > 0.5f) {
+                median_idx = cur_idx;
+            }
 
             T = next_T;
         }
@@ -271,6 +282,9 @@ __global__ void __launch_bounds__(subtile_fwd::THREADS)
                                        : (pix_out[k] + T * backgrounds[k]);
         }
         last_ids[pix_id] = static_cast<int32_t>(cur_idx);
+        if (median_ids != nullptr) {
+            median_ids[pix_id] = static_cast<int32_t>(median_idx);
+        }
     }
 }
 
@@ -291,6 +305,7 @@ void launch_rasterize_to_pixels_fwd_subtile(
     torch::Tensor &renders,            // [C, image_height, image_width, CDIM]
     torch::Tensor &alphas,             // [C, image_height, image_width, 1]
     torch::Tensor &last_ids,           // [C, image_height, image_width]
+    int32_t *median_ids,               // [C, image_height, image_width] or nullptr
     const cudaStream_t stream
 ) {
     TORCH_CHECK(
@@ -321,7 +336,8 @@ void launch_rasterize_to_pixels_fwd_subtile(
             flatten_ids.data_ptr<int32_t>(),
             renders.data_ptr<float>(),
             alphas.data_ptr<float>(),
-            last_ids.data_ptr<int32_t>()
+            last_ids.data_ptr<int32_t>(),
+            median_ids
         );
 }
 

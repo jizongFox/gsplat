@@ -1,6 +1,6 @@
 import os
 import warnings
-from typing import Callable, Optional, Tuple, Any
+from typing import Callable, Optional, Tuple, Any, Union
 
 import torch
 from jaxtyping import Float
@@ -534,7 +534,8 @@ def rasterize_to_pixels(
     absgrad: bool = False,
     forward: Literal["pixel", "subtile"] = "pixel",
     backward: Literal["block", "warp_private"] = "block",
-) -> Tuple[Tensor, Tensor]:
+    return_median_ids: bool = False,
+) -> Union[Tuple[Tensor, Tensor], Tuple[Tensor, Tensor, Tensor]]:
     """Rasterizes Gaussians to pixels.
 
     Pixels of masked-out tiles (``masks`` False) get the background color (0
@@ -567,12 +568,18 @@ def rasterize_to_pixels(
             a tile of whole warps, and other cases use "block". Same gradients up
             to the order of float atomics; faster or slower depending on the
             workload (PR #13).
+        return_median_ids: If True, also return the median ids. Default: False.
 
     Returns:
         A tuple:
 
         - **Rendered colors**. [C, image_height, image_width, channels]
         - **Rendered alphas**. [C, image_height, image_width, 1]
+        - **Median ids** (only with `return_median_ids`). Per pixel, the index
+          into `flatten_ids` of the Gaussian that brings the accumulated opacity
+          over 0.5 (the last blended one if it never does), as in the 2DGS
+          rasterizer. Only meaningful where the alpha is positive (0 elsewhere).
+          int32, [C, image_height, image_width]
     """
 
     if forward not in ("pixel", "subtile"):
@@ -655,7 +662,7 @@ def rasterize_to_pixels(
         f"Assert Failed: {tile_width} * {tile_size} >= {image_width}"
     )
 
-    render_colors, render_alphas = _RasterizeToPixels.apply(
+    render_colors, render_alphas, median_ids = _RasterizeToPixels.apply(
         means2d.contiguous(),
         conics.contiguous(),
         colors.contiguous(),
@@ -670,10 +677,13 @@ def rasterize_to_pixels(
         absgrad,
         forward == "subtile",
         backward == "warp_private",
+        return_median_ids,
     )
 
     if padded_channels > 0:
         render_colors = render_colors[..., :-padded_channels]
+    if return_median_ids:
+        return render_colors, render_alphas, median_ids
     return render_colors, render_alphas
 
 
@@ -1226,8 +1236,9 @@ class _RasterizeToPixels(torch.autograd.Function):
         absgrad: bool,
         subtile: bool,
         warp_private: bool,
-    ) -> Tuple[Tensor, Tensor]:
-        render_colors, render_alphas, last_ids = _make_lazy_cuda_func(
+        with_median: bool,
+    ) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
+        render_colors, render_alphas, last_ids, median_ids = _make_lazy_cuda_func(
             "rasterize_to_pixels_fwd"
         )(
             means2d,
@@ -1242,7 +1253,10 @@ class _RasterizeToPixels(torch.autograd.Function):
             isect_offsets,
             flatten_ids,
             subtile,
+            with_median,
         )
+        if median_ids is not None:
+            ctx.mark_non_differentiable(median_ids)
 
         ctx.save_for_backward(
             means2d,
@@ -1264,13 +1278,14 @@ class _RasterizeToPixels(torch.autograd.Function):
 
         # double to float
         render_alphas = render_alphas.float()
-        return render_colors, render_alphas
+        return render_colors, render_alphas, median_ids
 
     @staticmethod
     def backward(
         ctx,
         v_render_colors: Tensor,  # [C, H, W, 3]
         v_render_alphas: Tensor,  # [C, H, W, 1]
+        v_median_ids: Optional[Tensor],  # integer output, no gradient
     ):
         (
             means2d,
@@ -1331,6 +1346,7 @@ class _RasterizeToPixels(torch.autograd.Function):
             v_colors,
             v_opacities,
             v_backgrounds,
+            None,
             None,
             None,
             None,
@@ -2281,7 +2297,8 @@ def rasterize_to_pixels_2dgs(
     absgrad: bool = False,
     distloss: bool = False,
     forward: Literal["pixel", "subtile"] = "pixel",
-) -> Tuple[Tensor, Tensor]:
+    return_median_ids: bool = False,
+) -> Tuple[Tensor, ...]:
     """Rasterize Gaussians to pixels.
 
     Pixels of masked-out tiles (``masks`` False) get the background color (0
@@ -2307,6 +2324,7 @@ def rasterize_to_pixels_2dgs(
             surfels that can reach its 8x4 part of the tile (the 2DGS counterpart
             of `rasterize_to_pixels(forward="subtile")`, without its color
             staging). It needs tile_size 16.
+        return_median_ids: If True, also return the median ids. Default: False.
 
     Returns:
         A tuple:
@@ -2316,6 +2334,10 @@ def rasterize_to_pixels_2dgs(
         - **Rendered normals**.     [C, image_height, image_width, 3]
         - **Rendered distortion**.  [C, image_height, image_width, 1]
         - **Rendered median depth**.[C, image_height, image_width, 1]
+        - **Median ids** (only with `return_median_ids`). Per pixel, the index
+          into `flatten_ids` of the surfel that gives the median depth. Only
+          meaningful where the alpha is positive (0 elsewhere). int32,
+          [C, image_height, image_width]
 
 
     """
@@ -2380,6 +2402,7 @@ def rasterize_to_pixels_2dgs(
         render_normals,
         render_distort,
         render_median,
+        median_ids,
     ) = _RasterizeToPixels2DGS.apply(
         means2d.contiguous(),
         ray_transforms.contiguous(),
@@ -2402,7 +2425,16 @@ def rasterize_to_pixels_2dgs(
     if padded_channels > 0:
         render_colors = render_colors[..., :-padded_channels]
 
-    return render_colors, render_alphas, render_normals, render_distort, render_median
+    outputs = (
+        render_colors,
+        render_alphas,
+        render_normals,
+        render_distort,
+        render_median,
+    )
+    if return_median_ids:
+        return outputs + (median_ids,)
+    return outputs
 
 
 @torch.no_grad()
@@ -2552,12 +2584,14 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
 
         # doubel to float
         render_alphas = render_alphas.float()
+        ctx.mark_non_differentiable(median_ids)
         return (
             render_colors,
             render_alphas,
             render_normals,
             render_distort,
             render_median,
+            median_ids,
         )
 
     @staticmethod
@@ -2568,6 +2602,7 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
         v_render_normals: Tensor,
         v_render_distort: Tensor,
         v_render_median: Tensor,
+        v_median_ids: Optional[Tensor],  # integer output, no gradient
     ):
         (
             means2d,

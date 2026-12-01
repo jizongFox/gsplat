@@ -72,8 +72,10 @@ def test_masked_tiles_have_zero_alpha_and_last_ids(forward):
     C, H, W = len(scene["masks"]), scene["height"], scene["width"]
     masked = _pixel_mask(scene)
     for _ in range(3):
-        _poison_allocator((C, H, W, 3), (C, H, W, 1), (C, H, W))
-        render, alpha, last_ids = _make_lazy_cuda_func("rasterize_to_pixels_fwd")(
+        _poison_allocator((C, H, W, 3), (C, H, W, 1), (C, H, W), (C, H, W))
+        render, alpha, last_ids, median_ids = _make_lazy_cuda_func(
+            "rasterize_to_pixels_fwd"
+        )(
             scene["means2d"].contiguous(),
             scene["conics"].contiguous(),
             scene["colors"].contiguous(),
@@ -86,10 +88,12 @@ def test_masked_tiles_have_zero_alpha_and_last_ids(forward):
             scene["offsets"],
             scene["flatten_ids"],
             forward == "subtile",
+            True,
         )
         assert bool(masked.any()) and bool((~masked).any())
         assert bool((alpha[..., 0][masked] == 0).all())
         assert bool((last_ids[masked] == 0).all())
+        assert bool((median_ids[masked] == 0).all())
         expected = scene["backgrounds"][:, None, None, :].expand_as(render)
         assert torch.equal(render[masked], expected[masked])
 

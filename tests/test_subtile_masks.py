@@ -156,7 +156,8 @@ def test_subtile_forward_masked_partial_warps(channels):
 
 
 def _raw_forward(means2d, conics, colors, opacities, forward):
-    """One 16x16 tile; returns render, alpha and last_ids of the CUDA op."""
+    """One 16x16 tile; returns render, alpha, last_ids and median_ids of the
+    CUDA op."""
     from gsplat.cuda._wrapper import _make_lazy_cuda_func
 
     n = means2d.shape[1]
@@ -173,6 +174,7 @@ def _raw_forward(means2d, conics, colors, opacities, forward):
         torch.zeros((1, 1, 1), dtype=torch.int32, device=device),
         torch.arange(n, dtype=torch.int32, device=device),
         forward == "subtile",
+        True,
     )
 
 

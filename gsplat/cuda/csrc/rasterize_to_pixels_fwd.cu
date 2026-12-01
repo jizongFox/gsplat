@@ -35,7 +35,8 @@ __global__ void rasterize_to_pixels_fwd_kernel(
     const int32_t *__restrict__ flatten_ids,  // [n_isects]
     S *__restrict__ render_colors, // [C, image_height, image_width, COLOR_DIM]
     S *__restrict__ render_alphas, // [C, image_height, image_width, 1]
-    int32_t *__restrict__ last_ids // [C, image_height, image_width]
+    int32_t *__restrict__ last_ids, // [C, image_height, image_width]
+    int32_t *__restrict__ median_ids // [C, image_height, image_width] or nullptr
 ) {
     // each thread draws one pixel, but also timeshares caching gaussians in a
     // shared tile
@@ -51,6 +52,9 @@ __global__ void rasterize_to_pixels_fwd_kernel(
     render_colors += camera_id * image_height * image_width * COLOR_DIM;
     render_alphas += camera_id * image_height * image_width;
     last_ids += camera_id * image_height * image_width;
+    if (median_ids != nullptr) {
+        median_ids += camera_id * image_height * image_width;
+    }
     if (backgrounds != nullptr) {
         backgrounds += camera_id * COLOR_DIM;
     }
@@ -77,6 +81,9 @@ __global__ void rasterize_to_pixels_fwd_kernel(
         }
         render_alphas[pix_id] = 0.0f;
         last_ids[pix_id] = 0;
+        if (median_ids != nullptr) {
+            median_ids[pix_id] = 0;
+        }
         return;
     }
 
@@ -107,6 +114,8 @@ __global__ void rasterize_to_pixels_fwd_kernel(
     S T = 1.0f;
     // index of most recent gaussian to write to this thread's pixel
     uint32_t cur_idx = 0;
+    // index of the gaussian that brings the accumulated opacity over 0.5
+    uint32_t median_idx = 0;
 
     // collect and process batches of gaussians
     // each thread loads one gaussian at a time before rasterizing its
@@ -161,6 +170,9 @@ __global__ void rasterize_to_pixels_fwd_kernel(
                 pix_out[k] += c_ptr[k] * vis;
             }
             cur_idx = batch_start + t;
+            if (T > 0.5f) {
+                median_idx = cur_idx;
+            }
 
             T = next_T;
         }
@@ -181,11 +193,15 @@ __global__ void rasterize_to_pixels_fwd_kernel(
         }
         // index in bin of last gaussian in this pixel
         last_ids[pix_id] = static_cast<int32_t>(cur_idx);
+        if (median_ids != nullptr) {
+            median_ids[pix_id] = static_cast<int32_t>(median_idx);
+        }
     }
 }
 
 template <uint32_t CDIM>
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> call_kernel_with_dim(
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+call_kernel_with_dim(
     // Gaussian parameters
     const torch::Tensor &means2d,   // [C, N, 2] or [nnz, 2]
     const torch::Tensor &conics,    // [C, N, 3] or [nnz, 3]
@@ -200,7 +216,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> call_kernel_with_dim(
     // intersections
     const torch::Tensor &tile_offsets, // [C, tile_height, tile_width]
     const torch::Tensor &flatten_ids,  // [n_isects]
-    const bool subtile
+    const bool subtile,
+    const bool with_median
 ) {
     GSPLAT_DEVICE_GUARD(means2d);
     GSPLAT_CHECK_INPUT(means2d);
@@ -240,6 +257,16 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> call_kernel_with_dim(
     torch::Tensor last_ids = torch::empty(
         {C, image_height, image_width}, means2d.options().dtype(torch::kInt32)
     );
+    // undefined (None in Python) unless requested
+    torch::Tensor median_ids;
+    if (with_median) {
+        median_ids = torch::empty(
+            {C, image_height, image_width},
+            means2d.options().dtype(torch::kInt32)
+        );
+    }
+    int32_t *median_ids_ptr =
+        with_median ? median_ids.data_ptr<int32_t>() : nullptr;
 
     at::cuda::CUDAStream stream = at::cuda::getCurrentCUDAStream();
     if (subtile) {
@@ -258,9 +285,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> call_kernel_with_dim(
             renders,
             alphas,
             last_ids,
+            median_ids_ptr,
             stream
         );
-        return std::make_tuple(renders, alphas, last_ids);
+        return std::make_tuple(renders, alphas, last_ids, median_ids);
     }
     const uint32_t shared_mem =
         tile_size * tile_size *
@@ -302,13 +330,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> call_kernel_with_dim(
             flatten_ids.data_ptr<int32_t>(),
             renders.data_ptr<float>(),
             alphas.data_ptr<float>(),
-            last_ids.data_ptr<int32_t>()
+            last_ids.data_ptr<int32_t>(),
+            median_ids_ptr
         );
 
-    return std::make_tuple(renders, alphas, last_ids);
+    return std::make_tuple(renders, alphas, last_ids, median_ids);
 }
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 rasterize_to_pixels_fwd_tensor(
     // Gaussian parameters
     const torch::Tensor &means2d,   // [C, N, 2] or [nnz, 2]
@@ -324,7 +353,8 @@ rasterize_to_pixels_fwd_tensor(
     // intersections
     const torch::Tensor &tile_offsets, // [C, tile_height, tile_width]
     const torch::Tensor &flatten_ids,  // [n_isects]
-    const bool subtile
+    const bool subtile,
+    const bool with_median
 ) {
     GSPLAT_CHECK_INPUT(colors);
     uint32_t channels = colors.size(-1);
@@ -343,7 +373,8 @@ rasterize_to_pixels_fwd_tensor(
             tile_size,                                                         \
             tile_offsets,                                                      \
             flatten_ids,                                                       \
-            subtile                                                      \
+            subtile,                                                           \
+            with_median                                                        \
         );
 
     // TODO: an optimization can be done by passing the actual number of
