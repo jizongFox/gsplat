@@ -2356,7 +2356,9 @@ def rasterize_to_pixels_2dgs(
     absgrad: bool = False,
     distloss: bool = False,
     forward: Literal["pixel", "subtile"] = "pixel",
-) -> Tuple[Tensor, Tensor]:
+    depth_source: Literal["center", "intersection"] = "center",
+    depth_channel: Optional[int] = None,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Rasterize Gaussians to pixels.
 
     Pixels of masked-out tiles (``masks`` False) get the background color (0
@@ -2383,6 +2385,21 @@ def rasterize_to_pixels_2dgs(
             surfels that can reach its 8x4 part of the tile (the 2DGS counterpart
             of `rasterize_to_pixels(forward="subtile")`, without its color
             staging). It needs tile_size 16.
+        depth_source: Depth each surfel contributes to a pixel. "center"
+            (default) uses the surfel centre's camera Z read from
+            `colors[..., depth_channel]`. "intersection" uses the camera Z where
+            the pixel's ray hits the surfel plane: it is composited into
+            `depth_channel` (when given) and is the median depth; surfels whose
+            hit is not in front of the camera (or not finite) are skipped at
+            that pixel. Tiles stay sorted by centre depth in both modes, and the
+            distortion always uses the centre depths.
+        depth_channel: Index of the channel of `colors` holding the centre
+            camera depth. None: `colors` carry no depth channel, and the centre
+            mode reads the last channel (the previous behaviour).
+
+    With depth_source "intersection", the gradient of the rendered distortion is
+    only propagated with `distloss=True`, which keeps the centre-depth moment
+    for the backward.
 
     Returns:
         A tuple:
@@ -2397,6 +2414,8 @@ def rasterize_to_pixels_2dgs(
     """
     if forward not in ("pixel", "subtile"):
         raise ValueError(f"Unknown forward kernel: {forward!r}")
+    if depth_source not in ("center", "intersection"):
+        raise ValueError(f"Unknown depth_source: {depth_source!r}")
     C = isect_offsets.size(0)
     device = means2d.device
     if packed:
@@ -2424,6 +2443,17 @@ def rasterize_to_pixels_2dgs(
     if channels > 512 or channels == 0:
         # TODO: maybe worth to support zero channels?
         raise ValueError(f"Unsupported number of color channels: {channels}")
+    # the depth channel among the real channels, fixed before the padding
+    if depth_channel is None:
+        center_channel = channels - 1
+    else:
+        if not -channels <= depth_channel < channels:
+            raise ValueError(
+                f"depth_channel {depth_channel} is out of range for {channels} channels"
+            )
+        center_channel = depth_channel % channels
+    intersection = depth_source == "intersection"
+    composite_depth = intersection and depth_channel is not None
     if channels not in (1, 2, 3, 4, 8, 16, 32, 64, 128, 256, 512):
         padded_channels = (1 << (channels - 1).bit_length()) - channels
         colors = torch.cat(
@@ -2473,6 +2503,9 @@ def rasterize_to_pixels_2dgs(
         absgrad,
         distloss,
         forward == "subtile",
+        center_channel,
+        intersection,
+        composite_depth,
     )
 
     if padded_channels > 0:
@@ -2580,6 +2613,9 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
         absgrad: bool,
         distloss: bool,
         subtile: bool,
+        depth_channel: int,
+        intersection: bool,
+        composite_depth: bool,
     ) -> Tuple[Tensor, Tensor]:
         (
             render_colors,
@@ -2589,6 +2625,7 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
             render_median,
             last_ids,
             median_ids,
+            render_center_depth,
         ) = _make_lazy_cuda_func("rasterize_to_pixels_fwd_2dgs")(
             means2d,
             ray_transforms,
@@ -2603,6 +2640,12 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
             isect_offsets,
             flatten_ids,
             subtile,
+            depth_channel,
+            intersection,
+            composite_depth,
+            # the depth channel then holds hit depths; the distortion backward
+            # needs the centre moment
+            intersection and distloss,
         )
 
         ctx.save_for_backward(
@@ -2619,12 +2662,16 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
             render_alphas,
             last_ids,
             median_ids,
+            render_center_depth,
         )
         ctx.width = width
         ctx.height = height
         ctx.tile_size = tile_size
         ctx.absgrad = absgrad
         ctx.distloss = distloss
+        ctx.depth_channel = depth_channel
+        ctx.intersection = intersection
+        ctx.composite_depth = composite_depth
 
         # doubel to float
         render_alphas = render_alphas.float()
@@ -2659,6 +2706,7 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
             render_alphas,
             last_ids,
             median_ids,
+            render_center_depth,
         ) = ctx.saved_tensors
         width = ctx.width
         height = ctx.height
@@ -2696,6 +2744,10 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
             v_render_distort.contiguous(),
             v_render_median.contiguous(),
             absgrad,
+            ctx.depth_channel,
+            ctx.intersection,
+            ctx.composite_depth,
+            render_center_depth,
         )
         if absgrad:
             means2d.absgrad = v_means2d_abs
@@ -2715,6 +2767,9 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
             v_normals,
             v_densify,
             v_backgrounds,
+            None,
+            None,
+            None,
             None,
             None,
             None,

@@ -40,7 +40,7 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
     const int32_t *__restrict__ tile_offsets, // [C, tile_height, tile_width]    // Intersection offsets outputs from `isect_offset_encode()`, this is the result of a prefix sum, and
                                                                                  // gives the interval that our gaussians are gonna use.
     const int32_t *__restrict__ flatten_ids,  // [n_isects]                      // The global flatten indices in [C * N] or [nnz] from  `isect_tiles()`.
-    
+    const SurfelDepth depth_cfg,              // which depth is blended (raster_alpha_2dgs.cuh)
     
     // outputs
     S *__restrict__ render_colors,  // [C, image_height, image_width, COLOR_DIM]
@@ -48,6 +48,7 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
     S *__restrict__ render_normals, // [C, image_height, image_width, 3]
     S *__restrict__ render_distort, // [C, image_height, image_width, 1]  // Stores the per-pixel distortion error proposed in Mip-NeRF 360.
     S *__restrict__ render_median,  // [C, image_height, image_width, 1]  // Stores the median depth contribution for each pixel "set to the depth of the Gaussian that brings the accumulated opacity over 0.5."
+    S *__restrict__ render_center_depth, // [C, image_height, image_width, 1] or nullptr // sum(T_i alpha_i z_center_i), kept for the distortion backward in the intersection mode
     int32_t *__restrict__ last_ids, // [C, image_height, image_width]     // Stores the index of the last Gaussian that contributed to each pixel.
     int32_t *__restrict__ median_ids // [C, image_height, image_width]    // Stores the index of the Gaussian that contributes to the median depth for each pixel (bring over 0.5).
 ) {
@@ -76,6 +77,9 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
     render_normals += camera_id * image_height * image_width * 3;
     render_distort += camera_id * image_height * image_width;
     render_median += camera_id * image_height * image_width;
+    if (render_center_depth != nullptr) {
+        render_center_depth += camera_id * image_height * image_width;
+    }
     median_ids += camera_id * image_height * image_width;
 
     // get the global offset of the background and mask
@@ -103,7 +107,8 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
     if (masks != nullptr && inside && !masks[tile_id]) {
         write_empty_surfel_pixel<COLOR_DIM, S>(
             pix_id, backgrounds, render_colors, render_alphas, render_normals,
-            render_distort, render_median, last_ids, median_ids
+            render_distort, render_median, render_center_depth, last_ids,
+            median_ids
         );
         return;
     }
@@ -270,10 +275,17 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
             // the per-pixel weight and alpha (raster_alpha_2dgs.cuh): smaller of
             // the ray-splat intersection and the screen-space low-pass
             S alpha;
+            vec2<S> s;
             if (!surfel_alpha<S>(
                     xy_opacity_batch[t], M_u_batch[t], M_v_batch[t],
-                    M_w_batch[t], px, py, alpha
+                    M_w_batch[t], px, py, alpha, s
                 )) {
+                continue;
+            }
+            // the ray-splat hit depth, whichever weight gave alpha
+            S z_hit = 0.f;
+            if (depth_cfg.intersection &&
+                !surfel_hit_depth<S>(s, M_w_batch[t], z_hit)) {
                 continue;
             }
 
@@ -288,7 +300,7 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
             surfel_blend<COLOR_DIM, S>(
                 alpha, T, colors + g * COLOR_DIM, normals + g * 3, pix_out,
                 normal_out, render_distort != nullptr, distort, accum_vis_depth,
-                median_depth, median_idx, batch_start + t
+                median_depth, median_idx, batch_start + t, depth_cfg, z_hit
             );
             cur_idx = batch_start + t;
 
@@ -320,6 +332,9 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
         }
 
         render_median[pix_id] = median_depth;
+        if (render_center_depth != nullptr) {
+            render_center_depth[pix_id] = accum_vis_depth;
+        }
         // index in bin of gaussian that contributes to median depth
         median_ids[pix_id] = static_cast<int32_t>(median_idx);
     }
@@ -327,6 +342,7 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
 
 template <uint32_t CDIM>
 std::tuple<
+    torch::Tensor,
     torch::Tensor,
     torch::Tensor,
     torch::Tensor,
@@ -350,7 +366,10 @@ call_kernel_with_dim(
     // intersections
     const torch::Tensor &tile_offsets, // [C, tile_height, tile_width]
     const torch::Tensor &flatten_ids,  // [n_isects]
-    const bool subtile
+    const bool subtile,
+    // depth (SurfelDepth)
+    const SurfelDepth depth_cfg,
+    const bool keep_center_depth
 ) {
     GSPLAT_DEVICE_GUARD(means2d);
     GSPLAT_CHECK_INPUT(means2d);
@@ -408,6 +427,14 @@ call_kernel_with_dim(
         {C, image_height, image_width, 1},
         means2d.options().dtype(torch::kFloat32)
     );
+    // sum(T_i alpha_i z_center_i), only where the backward needs it apart from
+    // the composited depth channel (see rasterize_to_pixels_2dgs)
+    torch::Tensor render_center_depth = torch::empty(
+        {keep_center_depth ? C : 0, image_height, image_width, 1},
+        means2d.options().dtype(torch::kFloat32)
+    );
+    float *center_depth_ptr =
+        keep_center_depth ? render_center_depth.data_ptr<float>() : nullptr;
 
     at::cuda::CUDAStream stream = at::cuda::getCurrentCUDAStream();
     if (subtile) {
@@ -424,11 +451,13 @@ call_kernel_with_dim(
             tile_size,
             tile_offsets,
             flatten_ids,
+            depth_cfg,
             renders,
             alphas,
             render_normals,
             render_distort,
             render_median,
+            center_depth_ptr,
             last_ids,
             median_ids,
             stream
@@ -440,7 +469,8 @@ call_kernel_with_dim(
             render_distort,
             render_median,
             last_ids,
-            median_ids
+            median_ids,
+            render_center_depth
         );
     }
     const uint32_t shared_mem =
@@ -483,11 +513,13 @@ call_kernel_with_dim(
             tile_height,
             tile_offsets.data_ptr<int32_t>(),
             flatten_ids.data_ptr<int32_t>(),
+            depth_cfg,
             renders.data_ptr<float>(),
             alphas.data_ptr<float>(),
             render_normals.data_ptr<float>(),
             render_distort.data_ptr<float>(),
             render_median.data_ptr<float>(),
+            center_depth_ptr,
             last_ids.data_ptr<int32_t>(),
             median_ids.data_ptr<int32_t>()
         );
@@ -499,11 +531,13 @@ call_kernel_with_dim(
         render_distort,
         render_median,
         last_ids,
-        median_ids
+        median_ids,
+        render_center_depth
     );
 }
 
 std::tuple<
+    torch::Tensor,
     torch::Tensor,
     torch::Tensor,
     torch::Tensor,
@@ -527,16 +561,36 @@ rasterize_to_pixels_fwd_2dgs_tensor(
     // intersections
     const torch::Tensor &tile_offsets, // [C, tile_height, tile_width]
     const torch::Tensor &flatten_ids,  // [n_isects]
-    const bool subtile
+    const bool subtile,
+    // depth
+    const uint32_t depth_channel,     // channel of colors with the centre depth
+    const bool intersection_depth,    // median (and composite) take the hit depth
+    const bool composite_depth,       // the hit depth replaces depth_channel
+    const bool keep_center_depth      // also return sum(T_i alpha_i z_center_i)
 ) {
     GSPLAT_CHECK_INPUT(colors);
     uint32_t channels = colors.size(-1);
+    TORCH_CHECK(
+        depth_channel < channels,
+        "depth_channel ",
+        depth_channel,
+        " is out of range for ",
+        channels,
+        " channels"
+    );
+    TORCH_CHECK(
+        intersection_depth || !composite_depth,
+        "composite_depth needs intersection_depth"
+    );
+    const SurfelDepth depth_cfg = {
+        depth_channel, intersection_depth, composite_depth
+    };
 
 #define __GS__CALL_(N)                                                         \
     case N:                                                                    \
         return call_kernel_with_dim<N>(                                        \
             means2d,                                                           \
-            ray_transforms,                                                            \
+            ray_transforms,                                                    \
             colors,                                                            \
             opacities,                                                         \
             normals,                                                           \
@@ -547,7 +601,9 @@ rasterize_to_pixels_fwd_2dgs_tensor(
             tile_size,                                                         \
             tile_offsets,                                                      \
             flatten_ids,                                                       \
-            subtile                                                            \
+            subtile,                                                           \
+            depth_cfg,                                                         \
+            keep_center_depth                                                  \
         );
     // TODO: an optimization can be done by passing the actual number of
     // channels into the kernel functions and avoid necessary global memory

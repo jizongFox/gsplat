@@ -1067,6 +1067,7 @@ def rasterization_2dgs(
     depth_mode: Literal["expected", "median"] = "expected",
     normals_coordinate: Literal["world", "camera"] = "world",
     rasterize_forward: Literal["pixel", "subtile"] = "pixel",
+    depth_source: Literal["center", "intersection"] = "center",
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Dict]:
     """Rasterize a set of 2D Gaussians (N) to a batch of image planes (C).
 
@@ -1129,6 +1130,14 @@ def rasterization_2dgs(
         rasterize_forward: Forward kernel of the rasterizer, "pixel" (default) or
             "subtile" (same outputs), see `rasterize_to_pixels_2dgs(forward=...)`.
             "subtile" needs tile_size 16.
+        depth_source: Depth each splat contributes to a pixel, for the rendered
+            depth ("D"/"ED" channel) and `render_median`. "center" (default) is
+            the splat centre's camera Z. "intersection" is the camera Z where the
+            pixel's ray hits the splat plane: "D" is sum(T_i alpha_i z_hit_i),
+            "ED" that over the accumulated opacity, and the median the hit depth
+            of the splat that brings the accumulated opacity over 0.5. Tiles are
+            sorted by centre depth in both modes, and `distloss` uses centre
+            depths. `depth_mode` still picks the depth for the depth normals.
 
     Returns:
         A tuple:
@@ -1193,6 +1202,7 @@ def rasterization_2dgs(
     assert viewmats.shape == (C, 4, 4), viewmats.shape
     assert Ks.shape == (C, 3, 3), Ks.shape
     assert render_mode in ["RGB", "D", "ED", "RGB+D", "RGB+ED"], render_mode
+    assert depth_source in ["center", "intersection"], depth_source
     if distloss:
         assert render_mode in [
             "D",
@@ -1309,6 +1319,8 @@ def rasterization_2dgs(
         pass
     if backgrounds is not None:
         assert backgrounds.shape == (C, colors.shape[-1]), backgrounds.shape
+    # the depth modes put the (centre) depth in the last channel
+    depth_channel = None if render_mode == "RGB" else colors.shape[-1] - 1
 
     (
         render_colors,
@@ -1333,6 +1345,8 @@ def rasterization_2dgs(
         absgrad=absgrad,
         distloss=distloss,
         forward=rasterize_forward,
+        depth_source=depth_source,
+        depth_channel=depth_channel,
     )
     render_normals_from_depth = None
     if render_mode in ["ED", "RGB+ED"]:

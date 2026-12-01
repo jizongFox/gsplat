@@ -228,11 +228,13 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
         const uint32_t tile_height,
         const int32_t *__restrict__ tile_offsets,
         const int32_t *__restrict__ flatten_ids,
+        const SurfelDepth depth_cfg,
         S *__restrict__ render_colors,
         S *__restrict__ render_alphas,
         S *__restrict__ render_normals,
         S *__restrict__ render_distort,
         S *__restrict__ render_median,
+        S *__restrict__ render_center_depth,
         int32_t *__restrict__ last_ids,
         int32_t *__restrict__ median_ids
     ) {
@@ -259,6 +261,9 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
         render_distort += camera_id * pixels;
     }
     render_median += camera_id * pixels;
+    if (render_center_depth != nullptr) {
+        render_center_depth += camera_id * pixels;
+    }
     last_ids += camera_id * pixels;
     median_ids += camera_id * pixels;
     if (backgrounds != nullptr) {
@@ -280,7 +285,8 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
         if (inside) {
             write_empty_surfel_pixel<COLOR_DIM, S>(
                 pix_id, backgrounds, render_colors, render_alphas, render_normals,
-                render_distort, render_median, last_ids, median_ids
+                render_distort, render_median, render_center_depth, last_ids,
+                median_ids
             );
         }
         return;
@@ -346,10 +352,16 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
             const uint32_t t = hits[warp_id][h];
             // the default kernel's per-pixel step (raster_alpha_2dgs.cuh)
             S alpha;
+            vec2<S> s;
             if (!surfel_alpha<S>(
                     xy_opacity_batch[t], M_u_batch[t], M_v_batch[t],
-                    M_w_batch[t], px, py, alpha
+                    M_w_batch[t], px, py, alpha, s
                 )) {
+                continue;
+            }
+            S z_hit = 0.f;
+            if (depth_cfg.intersection &&
+                !surfel_hit_depth<S>(s, M_w_batch[t], z_hit)) {
                 continue;
             }
             const S next_T = surfel_next_T(T, alpha);
@@ -361,7 +373,7 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
             surfel_blend<COLOR_DIM, S>(
                 alpha, T, colors + g * COLOR_DIM, normals + g * 3, pix_out,
                 normal_out, render_distort != nullptr, distort, accum_vis_depth,
-                median_depth, median_idx, batch_start + t
+                median_depth, median_idx, batch_start + t, depth_cfg, z_hit
             );
             cur_idx = batch_start + t;
             T = next_T;
@@ -385,6 +397,9 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
             render_distort[pix_id] = distort;
         }
         render_median[pix_id] = median_depth;
+        if (render_center_depth != nullptr) {
+            render_center_depth[pix_id] = accum_vis_depth;
+        }
         median_ids[pix_id] = static_cast<int32_t>(median_idx);
     }
 }
@@ -404,11 +419,13 @@ void launch_rasterize_to_pixels_fwd_2dgs_subtile(
     const uint32_t tile_size,
     const torch::Tensor &tile_offsets, // [C, tile_height, tile_width]
     const torch::Tensor &flatten_ids,  // [n_isects]
+    const SurfelDepth depth_cfg,
     torch::Tensor &renders,
     torch::Tensor &alphas,
     torch::Tensor &render_normals,
     torch::Tensor &render_distort,
     torch::Tensor &render_median,
+    float *render_center_depth, // [C, image_height, image_width, 1] or nullptr
     torch::Tensor &last_ids,
     torch::Tensor &median_ids,
     const cudaStream_t stream
@@ -440,11 +457,13 @@ void launch_rasterize_to_pixels_fwd_2dgs_subtile(
             tile_height,
             tile_offsets.data_ptr<int32_t>(),
             flatten_ids.data_ptr<int32_t>(),
+            depth_cfg,
             renders.data_ptr<float>(),
             alphas.data_ptr<float>(),
             render_normals.data_ptr<float>(),
             render_distort.data_ptr<float>(),
             render_median.data_ptr<float>(),
+            render_center_depth,
             last_ids.data_ptr<int32_t>(),
             median_ids.data_ptr<int32_t>()
         );

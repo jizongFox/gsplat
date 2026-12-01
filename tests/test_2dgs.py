@@ -1204,6 +1204,314 @@ def test_rasterization_2dgs_distloss_grad_matches_per_camera():
         )
 
 
+def _tilted_surfel_scene():
+    """One splat tilted about x and y, in front of a camera whose principal
+    point is off the image centre."""
+    width, height = 64, 48
+    means = torch.tensor([[0.12, -0.07, 3.0]], device=device)
+    half_x, half_y = math.radians(35.0) / 2, math.radians(20.0) / 2
+    qx = torch.tensor([math.cos(half_x), math.sin(half_x), 0.0, 0.0])
+    qy = torch.tensor([math.cos(half_y), 0.0, math.sin(half_y), 0.0])
+    w1, x1, y1, z1 = qy.tolist()
+    w2, x2, y2, z2 = qx.tolist()
+    quats = torch.tensor(  # qy * qx, wxyz
+        [
+            [
+                w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+                w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+                w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+                w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+            ]
+        ],
+        device=device,
+    )
+    scales = torch.tensor([[0.35, 0.25, 1.0]], device=device)
+    opacities = torch.tensor([0.8], device=device)
+    colors = torch.tensor([[0.2, 0.5, 0.7]], device=device)
+    viewmats = torch.eye(4, device=device)[None]
+    Ks = torch.tensor(
+        [[90.0, 0.0, 27.3], [0.0, 80.0, 29.1], [0.0, 0.0, 1.0]], device=device
+    )[None]
+    return dict(
+        means=means,
+        quats=quats,
+        scales=scales,
+        opacities=opacities,
+        colors=colors,
+        viewmats=viewmats,
+        Ks=Ks,
+        width=width,
+        height=height,
+    )
+
+
+def _analytic_hit_depth(scene):
+    """Camera Z of each pixel centre's ray on the splat plane:
+    dot(n, c) / dot(n, K^-1 [x + 0.5, y + 0.5, 1]) (the CUDA pixel centres)."""
+    from gsplat.cuda._torch_impl import _quat_to_rotmat
+
+    R = _quat_to_rotmat(scene["quats"])[0]
+    n, c = R[:, 2], scene["means"][0]
+    ys, xs = torch.meshgrid(
+        torch.arange(scene["height"], device=device, dtype=torch.float32) + 0.5,
+        torch.arange(scene["width"], device=device, dtype=torch.float32) + 0.5,
+        indexing="ij",
+    )
+    pix = torch.stack((xs, ys, torch.ones_like(xs)), dim=-1)  # [H, W, 3]
+    rays = pix @ torch.linalg.inv(scene["Ks"][0]).T
+    return (n @ c) / (rays @ n)  # [H, W]
+
+
+def _render_tilted(scene, render_mode, depth_source, **kwargs):
+    from gsplat.rendering import rasterization_2dgs
+
+    extra = 1 if render_mode in ("RGB+D", "RGB+ED") else 0
+    return rasterization_2dgs(
+        scene["means"],
+        scene["quats"],
+        scene["scales"],
+        scene["opacities"],
+        scene["colors"],
+        scene["viewmats"],
+        scene["Ks"],
+        scene["width"],
+        scene["height"],
+        backgrounds=(
+            torch.zeros((1, scene["colors"].shape[-1]), device=device)
+            if extra
+            else None
+        ),
+        render_mode=render_mode,
+        depth_source=depth_source,
+        **kwargs,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("forward", ["pixel", "subtile"])
+def test_rasterization_2dgs_intersection_depth_matches_plane(packed, forward):
+    scene = _tilted_surfel_scene()
+    z_ref = _analytic_hit_depth(scene)
+    kw = dict(packed=packed, rasterize_forward=forward)
+    colors_ed, alphas, *_, median, _ = _render_tilted(
+        scene, "RGB+ED", "intersection", **kw
+    )
+    colors_d, alphas_d, *_ = _render_tilted(scene, "RGB+D", "intersection", **kw)
+    ed, d, alpha = colors_ed[0, ..., -1], colors_d[0, ..., -1], alphas[0, ..., 0]
+    median = median[0, ..., 0]
+
+    covered = alpha > 0
+    assert int(covered.sum()) > 200
+    # the depth varies over the splat: the hit depth is not the centre depth
+    assert float(z_ref[covered].max() - z_ref[covered].min()) > 0.5
+    torch.testing.assert_close(ed[covered], z_ref[covered], rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(median[covered], z_ref[covered], rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(d, alpha * ed, rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(alphas_d, alphas)
+    assert bool((d[~covered] == 0).all()) and bool((median[~covered] == 0).all())
+    # the colours are blended as before
+    colors_c, alphas_c, *_ = _render_tilted(scene, "RGB+ED", "center", **kw)
+    torch.testing.assert_close(colors_ed[..., :3], colors_c[..., :3])
+    torch.testing.assert_close(alphas, alphas_c)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_rasterization_2dgs_center_depth_unchanged():
+    scene = _tilted_surfel_scene()
+    colors, alphas, *_, median, _ = _render_tilted(scene, "RGB+ED", "center")
+    covered = alphas[0, ..., 0] > 0
+    z_c = scene["means"][0, 2].expand(int(covered.sum()))
+    # ED is D / alpha
+    torch.testing.assert_close(colors[0, ..., -1][covered], z_c, rtol=1e-5, atol=0)
+    torch.testing.assert_close(median[0, ..., 0][covered], z_c)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("packed", [False, True])
+def test_rasterization_2dgs_intersection_depth_grad_finite_difference(packed):
+    """ED, D and the median of one splat over pixels it covers well (the
+    contributor and the median stay the same under the perturbation)."""
+    scene = _tilted_surfel_scene()
+    with torch.no_grad():
+        _, alphas, *_ = _render_tilted(scene, "RGB+ED", "intersection")
+    mask = alphas[0, ..., 0] > 0.2
+    assert int(mask.sum()) > 100
+    g = torch.Generator(device=device).manual_seed(0)
+    w = torch.rand((3, *mask.shape), generator=g, device=device) * mask
+
+    def loss(means, quats, scales):
+        s = dict(scene, means=means, quats=quats, scales=scales)
+        colors_ed, _, _, _, _, median, _ = _render_tilted(
+            s, "RGB+ED", "intersection", packed=packed
+        )
+        colors_d, *_ = _render_tilted(s, "RGB+D", "intersection", packed=packed)
+        ed, d = colors_ed[0, ..., -1], colors_d[0, ..., -1]
+        return (w[0] * ed).sum() + (w[1] * median[0, ..., 0]).sum() + (w[2] * d).sum()
+
+    params = [scene[k].clone().requires_grad_() for k in ("means", "quats", "scales")]
+    grads = torch.autograd.grad(loss(*params), params)
+
+    eps = 2e-3
+    for p, grad, idx in (
+        (0, grads[0], [(0, 0), (0, 1), (0, 2)]),
+        (1, grads[1], [(0, 1), (0, 2), (0, 3)]),
+        (2, grads[2], [(0, 0), (0, 1)]),
+    ):
+        for i in idx:
+            plus = [t.detach().clone() for t in params]
+            minus = [t.detach().clone() for t in params]
+            plus[p][i] += eps
+            minus[p][i] -= eps
+            with torch.no_grad():
+                fd = (loss(*plus) - loss(*minus)) / (2 * eps)
+            torch.testing.assert_close(
+                grad[i], fd, rtol=2e-2, atol=2e-2 * float(grad.abs().max())
+            )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("depth_source", ["center", "intersection"])
+def test_rasterization_2dgs_depth_channel_with_padded_features(depth_source):
+    """5 features + depth = 6 channels are padded to 8 before the kernel: the
+    depth stays channel 5, not the last (padded) channel."""
+    scene = _tilted_surfel_scene()
+    base_colors, base_alphas, *_, base_median, _ = _render_tilted(
+        scene, "RGB+ED", depth_source
+    )
+    g = torch.Generator(device=device).manual_seed(1)
+    feats = torch.rand((1, 5), generator=g, device=device)
+    # the padding is allocated uninitialized: leave NaN in the allocator
+    poison = torch.full((128,), float("nan"), device=device)
+    del poison
+    colors, alphas, *_, median, _ = _render_tilted(
+        dict(scene, colors=feats), "RGB+ED", depth_source
+    )
+    assert colors.shape[-1] == 6
+    covered = alphas[0, ..., 0] > 0
+    torch.testing.assert_close(alphas, base_alphas)
+    torch.testing.assert_close(colors[..., -1], base_colors[..., -1])
+    torch.testing.assert_close(median, base_median)
+    assert bool(torch.isfinite(median).all())
+    if depth_source == "intersection":
+        z_ref = _analytic_hit_depth(scene)
+        torch.testing.assert_close(
+            median[0, ..., 0][covered], z_ref[covered], rtol=1e-4, atol=1e-4
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("depth_source", ["center", "intersection"])
+def test_rasterization_2dgs_depth_packed_matches_unpacked(test_data, depth_source):
+    from gsplat.rendering import rasterization_2dgs
+
+    viewmats, Ks = _make_two_camera_inputs(test_data)
+    quats = test_data["quats"].clone()
+    quats[:, 1] = 0.3  # tilt the splats: hit and centre depths differ
+    C = len(Ks)
+
+    def render(packed):
+        leaves = [
+            t.detach().clone().requires_grad_()
+            for t in (test_data["means"], quats, test_data["scales"])
+        ]
+        outs = rasterization_2dgs(
+            *leaves,
+            test_data["opacities"].squeeze(0),
+            test_data["colors"].squeeze(0),
+            viewmats,
+            Ks,
+            test_data["width"],
+            test_data["height"],
+            packed=packed,
+            backgrounds=torch.zeros((C, 3), device=device),
+            render_mode="RGB+ED",
+            distloss=True,
+            depth_source=depth_source,
+        )
+        images = [outs[i] for i in (0, 1, 4, 5)]
+        torch.manual_seed(5)
+        loss = sum((o * torch.randn_like(o)).sum() for o in images)
+        return [o.detach() for o in images], torch.autograd.grad(loss, leaves)
+
+    images_p, grads_p = render(True)
+    images_u, grads_u = render(False)
+    for a, b in zip(images_p, images_u):
+        torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-4)
+    for a, b in zip(grads_p, grads_u):
+        scale = float(b.abs().max())
+        torch.testing.assert_close(a, b, rtol=1e-3, atol=1e-4 * scale)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_rasterize_to_pixels_2dgs_intersection_distloss_uses_center_depth():
+    """With distloss the intersection mode keeps the centre-depth moment, so
+    the distortion and its gradient are those of the centre mode. The splats
+    are tilted but every hit is in front of the camera, so both modes blend the
+    same surfels."""
+    from gsplat.cuda._wrapper import (
+        fully_fused_projection_2dgs,
+        isect_offset_encode,
+        isect_tiles,
+        rasterize_to_pixels_2dgs,
+    )
+
+    torch.manual_seed(0)
+    N, width, height = 64, 96, 64
+    means = torch.rand(N, 3, device=device) * 2 - 1
+    means[:, 2] = means[:, 2] + 4
+    quats = torch.randn(N, 4, device=device) * 0.15
+    quats[:, 0] = 1.0
+    scales = torch.rand(N, 3, device=device) * 0.4 + 0.2
+    viewmats = torch.eye(4, device=device)[None].repeat(2, 1, 1)
+    viewmats[1, 0, 3] = 0.2
+    Ks = torch.tensor(
+        [[80.0, 0.0, 41.0], [0.0, 80.0, 35.0], [0.0, 0.0, 1.0]], device=device
+    )[None].repeat(2, 1, 1)
+    radii, means2d, depths, rt, normals = fully_fused_projection_2dgs(
+        means, quats, scales, viewmats, Ks, width, height
+    )
+    tw, th = math.ceil(width / 16), math.ceil(height / 16)
+    _, isect_ids, flatten_ids = isect_tiles(means2d, radii, depths, 16, tw, th)
+    offsets = isect_offset_encode(isect_ids, 2, tw, th)
+    colors = torch.cat(
+        (torch.rand(2, N, 3, device=device), depths[..., None]), dim=-1
+    ).detach()
+
+    def run(depth_source):
+        leaves = [t.detach().clone().requires_grad_() for t in (means2d, rt, colors)]
+        outs = rasterize_to_pixels_2dgs(
+            leaves[0],
+            leaves[1],
+            leaves[2],
+            torch.full((2, N), 0.6, device=device),
+            normals.detach(),
+            torch.zeros_like(means2d),
+            width,
+            height,
+            16,
+            offsets,
+            flatten_ids,
+            backgrounds=torch.rand((2, 4), device=device),
+            distloss=True,
+            depth_source=depth_source,
+            depth_channel=-1,
+        )
+        distort = outs[3]
+        (g_rt, g_colors) = torch.autograd.grad(distort.sum(), leaves[1:])
+        return outs[0].detach(), outs[1].detach(), distort.detach(), g_rt, g_colors
+
+    img_c, a_c, d_c, rt_c, col_c = run("center")
+    img_i, a_i, d_i, rt_i, col_i = run("intersection")
+    assert float(d_c.abs().max()) > 0
+    torch.testing.assert_close(a_i, a_c)
+    # the depth channel holds hit depths, which differ from the centre moment
+    assert float((img_i[..., -1] - img_c[..., -1]).abs().max()) > 1e-2
+    torch.testing.assert_close(d_i, d_c)
+    torch.testing.assert_close(col_i, col_c, rtol=1e-4, atol=1e-5)
+    torch.testing.assert_close(rt_i, rt_c, rtol=1e-4, atol=1e-5)
+
+
 if __name__ == "__main__":
     test_projection_2dgs(test_data())
     test_rasterize_to_pixels_2dgs(test_data())

@@ -14,6 +14,7 @@ namespace gsplat {
 // The weight is the smaller of the ray-splat intersection |s|^2 in the splat's
 // (u, v) frame (M_u, M_v, M_w: rows of the ray transform) and the screen-space
 // low-pass FILTER_INV_SQUARE |p - mean2d|^2; alpha is clamped to MAX_ALPHA.
+// s is the intersection in the (u, v) frame, whichever weight is used.
 // Returns false where the surfel is skipped: a ray parallel to the splat
 // (ray_cross.z == 0), negative sigma, or alpha below ALPHA_THRESHOLD.
 template <typename S>
@@ -24,7 +25,8 @@ inline __device__ bool surfel_alpha(
     const vec3<S> M_w,
     const S px,
     const S py,
-    S &alpha
+    S &alpha,
+    vec2<S> &s
 ) {
     // homogeneous planes of the pixel's ray in the splat's (u, v) frame; their
     // cross product is the intersection
@@ -38,8 +40,7 @@ inline __device__ bool surfel_alpha(
     if (ray_cross.z == 0.0) {
         return false;
     }
-    const vec2<S> s =
-        vec2<S>(ray_cross.x / ray_cross.z, ray_cross.y / ray_cross.z);
+    s = vec2<S>(ray_cross.x / ray_cross.z, ray_cross.y / ray_cross.z);
     const S gauss_weight_3d = s.x * s.x + s.y * s.y;
     const vec2<S> d = {xy_opac.x - px, xy_opac.y - py};
     const S gauss_weight_2d = FILTER_INV_SQUARE * (d.x * d.x + d.y * d.y);
@@ -54,12 +55,36 @@ template <typename S> inline __device__ S surfel_next_T(const S T, const S alpha
     return __fmul_rn(T, __fadd_rn(1.0f, -alpha));
 }
 
+// Which depth the 2DGS rasterizer blends (rasterize_to_pixels_2dgs's
+// depth_source and depth_channel), shared by the forward and backward kernels.
+struct SurfelDepth {
+    // colour channel holding the surfel centre's camera Z: the distortion
+    // always reads it, and so does the median in the centre mode
+    uint32_t channel;
+    // the median takes the ray-splat hit depth, and surfels without a usable
+    // hit depth (surfel_hit_depth) are skipped
+    bool intersection;
+    // the hit depth replaces `channel` in the composited colours
+    // (intersection only, and only when the colours carry a depth channel)
+    bool composite;
+};
+
+// Camera Z of the ray-splat hit. Row M_w of the ray transform maps the splat
+// point (s, 1) to the last homogeneous pixel coordinate, its camera Z. False
+// where it is no usable depth (not finite or not in front of the camera).
+// The roundings are explicit so that every kernel computes the same value.
+template <typename S>
+inline __device__ bool surfel_hit_depth(const vec2<S> s, const vec3<S> M_w, S &z_hit) {
+    z_hit = __fmaf_rn(s.x, M_w.x, __fmaf_rn(s.y, M_w.y, M_w.z));
+    return isfinite(z_hit) && z_hit > 0.f;
+}
+
 // One blending step for an accepted surfel: colours, normals, distortion and
-// median depth. Every rounding is explicit: the depth (the last colour channel)
-// times the blending weight appears in both the colour and the distortion
-// sums, and leaving it to the compiler lets it fuse one and reuse the other
-// differently per kernel. The kernels sharing this step therefore agree bit for
-// bit.
+// median depth. Every rounding is explicit: the depth times the blending
+// weight appears in both the colour and the distortion sums, and leaving it
+// to the compiler lets it fuse one and reuse the other differently per
+// kernel. The kernels sharing this step therefore agree bit for bit.
+// z_hit is read in the intersection mode only.
 template <uint32_t COLOR_DIM, typename S>
 inline __device__ void surfel_blend(
     const S alpha,
@@ -73,18 +98,23 @@ inline __device__ void surfel_blend(
     S &accum_vis_depth,
     S &median_depth,
     uint32_t &median_idx,
-    const uint32_t isect_idx
+    const uint32_t isect_idx,
+    const SurfelDepth depth_cfg,
+    const S z_hit
 ) {
     const S vis = __fmul_rn(T, alpha);
 #pragma unroll
     for (uint32_t k = 0; k < COLOR_DIM; ++k) {
-        pix_out[k] = __fmaf_rn(vis, c[k], pix_out[k]);
+        const S ck = (depth_cfg.composite && k == depth_cfg.channel) ? z_hit : c[k];
+        pix_out[k] = __fmaf_rn(vis, ck, pix_out[k]);
     }
 #pragma unroll
     for (uint32_t k = 0; k < 3; ++k) {
         normal_out[k] = __fmaf_rn(vis, n[k], normal_out[k]);
     }
-    const S depth = c[COLOR_DIM - 1];
+    // the distortion is defined on the centre depths: their order along the
+    // ray is the sort order, which hit depths need not follow
+    const S depth = c[depth_cfg.channel];
     if (with_distort) {
         // nerfacc: loss_bi_0 = weights * t_mids * exclusive_sum(weights),
         // loss_bi_1 = weights * exclusive_sum(weights * t_mids)
@@ -96,14 +126,15 @@ inline __device__ void surfel_blend(
     }
     // median depth: the surfel that brings the accumulated opacity over 0.5
     if (T > 0.5f) {
-        median_depth = depth;
+        median_depth = depth_cfg.intersection ? z_hit : depth;
         median_idx = isect_idx;
     }
 }
 
 // Outputs of a pixel no surfel reaches (a masked-out tile): the background
 // colour (0 without backgrounds), alpha 0, normal 0, distortion 0, median depth
-// 0, last_ids 0 and median_ids 0, the values an unmasked empty pixel gets.
+// 0, centre-depth moment 0 (when kept), last_ids 0 and median_ids 0, the values
+// an unmasked empty pixel gets.
 template <uint32_t COLOR_DIM, typename S>
 inline __device__ void write_empty_surfel_pixel(
     const int32_t pix_id,
@@ -113,6 +144,7 @@ inline __device__ void write_empty_surfel_pixel(
     S *__restrict__ render_normals,
     S *__restrict__ render_distort,
     S *__restrict__ render_median,
+    S *__restrict__ render_center_depth,
     int32_t *__restrict__ last_ids,
     int32_t *__restrict__ median_ids
 ) {
@@ -128,6 +160,9 @@ inline __device__ void write_empty_surfel_pixel(
         render_distort[pix_id] = 0.0f;
     }
     render_median[pix_id] = 0.0f;
+    if (render_center_depth != nullptr) {
+        render_center_depth[pix_id] = 0.0f;
+    }
     last_ids[pix_id] = 0;
     median_ids[pix_id] = 0;
 }
