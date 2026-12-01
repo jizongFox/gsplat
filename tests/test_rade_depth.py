@@ -290,6 +290,43 @@ def test_rasterization_rade_matches_reference(forward, flat, packed):
 
 
 @cuda
+def test_rasterization_2dgs_rade_culled_surfels_keep_gradients_finite():
+    """Culled surfels have uninitialised projection normals (NaN here)."""
+    from gsplat import rasterization_2dgs
+
+    device = torch.device("cuda:0")
+    means, quats, scales, opacities, colors, viewmats, Ks, width, height = (
+        _tilted_surfel(device)
+    )
+    # a second surfel behind the camera is culled
+    means = torch.cat([means, torch.tensor([[0.0, 0.0, -2.0]], device=device)])
+    quats, scales = quats.repeat(2, 1), scales.repeat(2, 1)
+    opacities, colors = opacities.repeat(2), colors.repeat(2, 1)
+    means.requires_grad_(True)
+    for _ in range(3):
+        # leave NaN-filled blocks of the normals' size in the caching allocator
+        blocks = [torch.full((1, 2, 3), float("nan"), device=device) for _ in range(8)]
+        del blocks
+        out = rasterization_2dgs(
+            means,
+            quats,
+            scales,
+            opacities,
+            colors,
+            viewmats,
+            Ks,
+            width,
+            height,
+            backgrounds=torch.zeros(1, 3, device=device),
+            render_mode="RGB+ED",
+            depth_model="rade",
+        )
+        assert out[6]["radii"][0, 1] == 0
+        (grad,) = torch.autograd.grad(out[0][..., 3].sum() + out[5].sum(), means)
+        assert torch.isfinite(grad).all()
+
+
+@cuda
 def test_rade_rejects_sparse_grad():
     """The planes are PyTorch ops on the parameters: their gradients are dense."""
     from gsplat import rasterization, rasterization_2dgs

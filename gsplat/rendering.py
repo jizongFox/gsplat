@@ -1373,9 +1373,14 @@ def rasterization_2dgs(
         # median, so zeros pad the channels to a supported count before it.
         if packed:  # visible camera-surfel pairs only, [nnz, 3]
             means_cam = rade.camera_means(means[gaussian_ids], viewmats[camera_ids])
+            plane_normals = normals
         else:  # [C, N, 3]
             means_cam = rade.camera_means(means, viewmats[:, None])
-        planes = rade.depth_planes(means_cam, normals)
+            # culled surfels (radii 0) keep uninitialised normals; their planes
+            # are never read but must stay finite, or backward turns their zero
+            # gradients into NaN
+            plane_normals = torch.where((radii > 0)[..., None], normals, 0.0)
+        planes = rade.depth_planes(means_cam, plane_normals)
         n_total = n_colors + 4
         n_pad = (1 << (n_total - 1).bit_length()) - n_total
         depth_colors = torch.cat(
