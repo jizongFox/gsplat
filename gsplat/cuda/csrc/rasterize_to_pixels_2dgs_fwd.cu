@@ -25,8 +25,8 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
     const uint32_t n_isects,  // number of ray-primitive intersections.
     const bool packed,       // whether the input tensors are packed
     const vec2<S> *__restrict__ means2d,   // Projected Gaussian means. [C, N, 2] if packed is False, [nnz, 2] if packed is True.
-    const S *__restrict__ ray_transforms,  // transformation matrices that transforms xy-planes in pixel spaces into splat coordinates. [C, N, 3, 3] if packed is False, [nnz, 3, 3] if packed is True.
-                                           // This is KWH in the paper, stored row-major: it maps splat [u, v, 1] to homogeneous screen coordinates.
+    const S *__restrict__ ray_transforms,  // Rows of K * WH, [C, N, 3, 3] or [nnz, 3, 3].
+                                           // Maps local (u, v, 1) to homogeneous pixel coordinates.
     const S *__restrict__ colors,      // [C, N, COLOR_DIM] or [nnz, COLOR_DIM]  // Gaussian colors or ND features.
     const S *__restrict__ opacities,   // [C, N] or [nnz]                        // Gaussian opacities that support per-view values.
     const S *__restrict__ normals,     // [C, N, 3] or [nnz, 3]                  // The normals in camera space.
@@ -218,56 +218,14 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
         // wait for other threads to collect the gaussians in batch
         block.sync();
 
-        /**
-         * ==================================================
-         * Forward rasterization pass:
-         * ==================================================
-         * 
-         * GSplat computes rasterization point of intersection as:
-         * 1. Generate 2 homogeneous plane parameter vectors as sets of points in UV space
-         * 2. Find the set of points that satisfy both conditions with the cross product
-         * 3. Find where this solution set intersects with UV plane using projective flattening
-         * 
-         * For each gaussian G_i and pixel q_xy:
-         * 
-         * 1. Compute homogeneous plane parameters:
-         *    h_u = p_x * M_w - M_u
-         *    h_v = p_y * M_w - M_v
-         *    where M_u, M_v, M_w are rows of the KWH transform
-         *
-         * Note: this works because:
-         *    for any vector q_uv [u, v, 1], applying co-vector h_u will yield the following expression: 
-         *    h_u * [u, v, 1]^T = P_x * (M_w * q_uv) - M_u * q_uv
-         *                      = P_x * q_ray.z - q_ray.x * q_ray.z
-         *    - where P_x is the x-coordinate of the ray origin
-         *    Thus: h_u  defines a set of q_uv where q_uv's projected x coordinate in ray space is P_x
-         *    which aligns with the homogeneous plane definition in original 2DGS paper (similar for h_v)
-         *
-         * 2. Compute intersection:
-         *    zeta = h_u × h_v
-         *    This cross product is the only solution that satisfies both homogeneous plane equations (dot product == 0)
-         * 
-         * 3. Project to UV space:
-         *    s_uv = [zeta_1/zeta_3, zeta_2/zeta_3]
-         *    - since UV space is essentially another ray space, and arbitrary scale of q_uv will not change the result of dot product over orthogonality
-         *    - thus, the result is the point of intersection in UV space
-         * 
-         * 4. Evaluate gaussian kernel:
-         *    G_i = exp(-(s_u^2 + s_v^2)/2)
-         * 
-         * 5. Accumulate color:
-         *    p_xy += alpha_i * c_i * G_i * prod(1 - alpha_j * G_j)
-         * 
-         * This method efficiently computes the point of intersection and 
-         * evaluates the gaussian kernel in UV space.
-         * Note: in some cases, we use the minimum of ray-intersection kernels and 2D projected gaussian kernels
-         */
-        // process gaussians in the current batch for this pixel
+        // surfel_alpha solves the local ray-splat intersection and evaluates
+        // alpha. surfel_blend accumulates the input features with T * alpha.
+        // rasterization_2dgs supplies the splat center's Z in depth modes.
         uint32_t batch_size = min(block_size, range_end - batch_start);
         for (uint32_t t = 0; (t < batch_size) && !done; ++t) {
 
-            // the per-pixel weight and alpha (raster_alpha_2dgs.cuh): smaller of
-            // the ray-splat intersection and the screen-space low-pass
+            // The Gaussian exponent uses the smaller squared distance in
+            // the local tangent plane or in the screen-space low-pass filter.
             S alpha;
             if (!surfel_alpha<S>(
                     xy_opacity_batch[t], u_Ms_batch[t], v_Ms_batch[t],

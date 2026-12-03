@@ -39,11 +39,13 @@ def _fully_fused_projection_2dgs(
     multiplier = torch.where(cos > 0, torch.tensor(1.0), torch.tensor(-1.0))
     normals *= multiplier
 
-    # ray transform matrix, omitting the z rotation
+    # T_cl maps (u, v, 1) to a camera-space point using the two scaled
+    # tangent axes and the splat center as columns.
     T_cl = torch.cat([RS_cl[..., :2], means_c[..., None]], dim=-1)  # [C, N, 3, 3]
     T_sl = torch.einsum("cij,cnjk->cnik", Ks[:, :3, :3], T_cl)  # [C, N, 3, 3]
-    # in paper notation M = (WH)^T
-    # later h_u = M @ h_x, h_v = M @ h_y (from space space to local tangent space)
+    # T_sl maps (u, v, 1) to (px * z, py * z, z). The bounds calculation
+    # below accesses its rows as columns of M. CUDA stores the rows of
+    # T_sl consecutively in the ray_transforms tensor.
     M = torch.transpose(T_sl, -1, -2)  # [C, N, 3, 3]
 
     t_u = RS_cl[..., 0]
@@ -71,18 +73,10 @@ def _fully_fused_projection_2dgs(
 
     # M_t = torch.einsum("...ij,...njk->...nik", Ks, torch.stack([t_u, t_v, P_c], dim=-1))
 
-    # M:
-    # [
-    # s_u K t_u,
-    # s_v K t_v,
-    # K P_mean
-    # ]
-
     # compute the AABB of gaussian
     test = torch.tensor([1.0, 1.0, -1.0], device=means.device).reshape(
         1, 1, 3
-    )  # this is in local tangent space
-    # represent a circle of gaussian. and try to project it into screen space.
+    )  # Diagonal of the local unit circle's dual conic.
     d = (M[..., 2] * M[..., 2] * test).sum(dim=-1, keepdim=True)  # [C, N, 1]
     # this is C22 of C_screen.
 
@@ -169,12 +163,7 @@ def accumulate_2dgs(
 
     M = ray_transforms[camera_ids, gaussian_ids]  # [M, 3, 3]
 
-    # M:
-    # [
-    # s_u K t_u,
-    # s_v K t_v,
-    # K P_mean
-    # ]
+    # This tensor uses the CUDA layout, with projection rows for px*z, py*z, z.
 
     h_u = -M[..., 0, :3] + M[..., 2, :3] * pixel_ids_x[..., None]  # [M, 3] (-1, 0, x)
     h_v = -M[..., 1, :3] + M[..., 2, :3] * pixel_ids_y[..., None]  # [M, 3] (0, -1, y)

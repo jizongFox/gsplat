@@ -30,6 +30,15 @@ inline __device__ bool surfel_alpha(
     // cross product is the intersection
     const vec3<S> h_u = px * w_M - u_M;
     const vec3<S> h_v = py * w_M - v_M;
+
+    // For q = (u, v, 1)^T at the hit, the projection rows give
+    // (dot(u_M, q), dot(v_M, q), dot(w_M, q)) = (px * z, py * z, z).
+    // Eliminating z gives the two constraints in 2DGS Eq. (9),
+    // dot(h_u, q) = dot(h_v, q) = 0. The first two components of h_u and
+    // h_v form a 2x2 system for the local (u, v).
+    // ray_cross.z = h_u.x * h_v.y - h_u.y * h_v.x is its determinant.
+    // Dividing by it gives the hit with homogeneous coordinate 1. Its
+    // camera-space depth can then be evaluated as dot(w_M, (u, v, 1)).
     const vec3<S> ray_cross = glm::cross(h_u, h_v);
     if (ray_cross.z == 0.0) {
         return false;
