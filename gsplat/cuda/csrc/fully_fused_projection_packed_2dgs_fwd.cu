@@ -90,6 +90,8 @@ __global__ void fully_fused_projection_packed_fwd_2dgs_kernel(
     T radius;
     vec3<T> normal;
     if (valid) {
+        // build ray transformation matrix and transform from world space to
+        // camera space
         quats += col_idx * 4;
         scales += col_idx * 3;
 
@@ -97,12 +99,8 @@ __global__ void fully_fused_projection_packed_fwd_2dgs_kernel(
             R * quat_to_rotmat<T>(glm::make_vec4(quats)) *
             mat3<T>(scales[0], 0.0, 0.0, 0.0, scales[1], 0.0, 0.0, 0.0, 1.0);
         ;
-        // WH maps (u, v, 1)^T on the splat to a camera point, using its two
-        // scaled tangent axes and its center as columns.
         mat3<T> WH = mat3<T>(RS_camera[0], RS_camera[1], mean_c);
 
-        // GLM's constructor gives K^T, so M is the transpose of K * WH.
-        // The rows of K * WH map (u, v, 1)^T to (px * z, py * z, z)^T.
         mat3<T> world_2_pix =
             mat3<T>(Ks[0], 0.0, Ks[2], 0.0, Ks[4], Ks[5], 0.0, 0.0, 1.0);
         M = glm::transpose(WH) * world_2_pix;
@@ -112,7 +110,6 @@ __global__ void fully_fused_projection_packed_fwd_2dgs_kernel(
         const vec3<T> M1 = vec3<T>(M[1][0], M[1][1], M[1][2]);
         const vec3<T> M2 = vec3<T>(M[2][0], M[2][1], M[2][2]);
 
-        // Diagonal of the local unit circle's dual conic.
         const vec3<T> temp_point = vec3<T>(1.0f, 1.0f, -1.0f);
         const T distance = sum(temp_point * M2 * M2);
 
@@ -175,7 +172,6 @@ __global__ void fully_fused_projection_packed_fwd_2dgs_kernel(
             means2d[thread_data * 2] = mean2d.x;
             means2d[thread_data * 2 + 1] = mean2d.y;
             depths[thread_data] = mean_c.z;
-            // Store projection rows in the same order as the dense kernel.
             ray_transforms[thread_data * 9] = M[0][0];
             ray_transforms[thread_data * 9 + 1] = M[0][1];
             ray_transforms[thread_data * 9 + 2] = M[0][2];
