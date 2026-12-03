@@ -4,7 +4,7 @@
 #include "types.cuh"
 #include "quat.cuh"
 
-#define FILTER_INV_SQUARE 2.0f
+#include "surfel_footprint.cuh"
 
 namespace gsplat {
 

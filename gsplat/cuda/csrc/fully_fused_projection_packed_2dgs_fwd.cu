@@ -1,5 +1,6 @@
 
 #include "bindings.h"
+#include "surfel_footprint.cuh"
 #include "helpers.cuh"
 #include "quat.cuh"
 #include "transform.cuh"
@@ -87,7 +88,7 @@ __global__ void fully_fused_projection_packed_fwd_2dgs_kernel(
 
     vec2<T> mean2d;
     mat3<T> M;
-    T radius;
+    int32_t radius = 0;
     vec3<T> normal;
     if (valid) {
         // build ray transformation matrix and transform from world space to
@@ -121,15 +122,19 @@ __global__ void fully_fused_projection_packed_fwd_2dgs_kernel(
 
         const vec2<T> temp = {sum(f * M0 * M0), sum(f * M1 * M1)};
         const vec2<T> half_extend = mean2d * mean2d - temp;
-        radius = (3.f * sqrt(max(1e-4, max(half_extend.x, half_extend.y))));
+        const T clip_radius = (3.f * sqrt(max(1e-4, max(half_extend.x, half_extend.y))));
 
-        if (radius <= radius_clip) {
+        if (clip_radius <= radius_clip) {
             valid = false;
         }
 
+        if (valid) {
+            radius = surfel_tile_radius(M0, M1, M2, mean2d, image_width, image_height);
+        }
         // mask out gaussians outside the image region
-        if (mean2d.x + radius <= 0 || mean2d.x - radius >= image_width ||
-            mean2d.y + radius <= 0 || mean2d.y - radius >= image_height) {
+        if (radius != INT_MAX &&
+            (double(mean2d.x) + radius <= 0 || double(mean2d.x) - radius >= image_width ||
+             double(mean2d.y) + radius <= 0 || double(mean2d.y) - radius >= image_height)) {
             valid = false;
         }
 
@@ -168,7 +173,7 @@ __global__ void fully_fused_projection_packed_fwd_2dgs_kernel(
             // write to outputs
             camera_ids[thread_data] = row_idx;   // cid
             gaussian_ids[thread_data] = col_idx; // gid
-            radii[thread_data] = (int32_t)ceil(radius);
+            radii[thread_data] = radius;
             means2d[thread_data * 2] = mean2d.x;
             means2d[thread_data * 2 + 1] = mean2d.y;
             depths[thread_data] = mean_c.z;

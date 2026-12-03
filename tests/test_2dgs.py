@@ -929,6 +929,54 @@ def test_isect_compact_box_2dgs(test_data):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("mode", ["off", "rect_min", "sweep"])
+@pytest.mark.parametrize("cx,scale,angle,opacity_value", [
+    (15.5, 0.00625, 0.0, 0.5),  # 0.125 px surfel; low-pass crosses a tile edge
+    (-1.0, 0.00625, 0.0, 0.5),  # only the low-pass footprint enters the image
+    (31.5, 0.3, math.pi / 4, 0.5),  # projected cutoff extends beyond 3x the unit contour
+    (31.5, 0.6, math.pi / 4, 0.5),  # cutoff disk crosses the camera plane
+    (15.5, 0.00625, 0.0, 1 / 255),  # equality at the centre survives
+])
+def test_2dgs_tile_coverage_against_pixel_oracle(packed, mode, cx, scale, angle, opacity_value):
+    from gsplat.rendering import rasterization_2dgs
+
+    width, height = 96, 32
+    focal, cy = 20.0, 1.5
+    opacity = torch.tensor([opacity_value], device=device, requires_grad=True)
+    _, alpha, *_, meta = rasterization_2dgs(
+        means=torch.tensor([[0.0, 0.0, 1.0]], device=device),
+        quats=torch.tensor([[math.cos(angle / 2), 0, math.sin(angle / 2), 0]], device=device),
+        scales=torch.tensor([[scale, scale, 1.0]], device=device),
+        opacities=opacity, colors=torch.ones(1, 3, device=device),
+        viewmats=torch.eye(4, device=device)[None],
+        Ks=torch.tensor([[[focal, 0, cx], [0, focal, cy], [0, 0, 1]]], device=device),
+        width=width, height=height, packed=packed, compact_box=mode != "off",
+        compact_box_impl="sweep" if mode == "off" else mode,
+    )
+
+    # Invert the tilted plane's pinhole map at EVERY pixel. This oracle uses
+    # neither projection radii nor a tile list, so it catches common omissions
+    # in the baseline and Compact Box alike.
+    v, u = torch.meshgrid(torch.arange(height, device=device, dtype=torch.float64) + 0.5,
+                          torch.arange(width, device=device, dtype=torch.float64) + 0.5,
+                          indexing="ij")
+    a = focal * scale * math.cos(angle)
+    b = scale * math.sin(angle)
+    s = (u - cx) / (a + b * (u - cx))
+    t = (v - cy) * (1 - b * s) / (focal * scale)
+    mean_u = cx + a * b / (1 - b * b)  # centre of the projected unit contour
+    rho = torch.minimum(s.square() + t.square(), 2 * ((u - mean_u).square() + (v - cy).square()))
+    expected = opacity_value * torch.exp(-0.5 * rho)
+    expected = torch.where(expected >= 1 / 255, expected, 0.0).float()
+    torch.testing.assert_close(alpha[0, ..., 0], expected, atol=2e-5, rtol=2e-4)
+    (grad_opacity,) = torch.autograd.grad(alpha.sum(), opacity)
+    torch.testing.assert_close(grad_opacity[0], expected.sum() / opacity_value, atol=2e-4, rtol=2e-4)
+    ids = meta["isect_ids"]
+    assert ids.unique().numel() == ids.numel() == meta["tiles_per_gauss"].sum().item()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
 def test_isect_compact_box_2dgs_invalid_ray_fallback(test_data):
     from gsplat.cuda._wrapper import fully_fused_projection_2dgs, isect_tiles
 

@@ -196,18 +196,20 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
     const vec2<T> half_extend = mean2d * mean2d - temp;
 
     // ==============================================
-    const T radius =
+    const T clip_radius =
         (3.f * sqrt(max(1e-4, max(half_extend.x, half_extend.y))));
 
-    if (radius <= radius_clip) {
+    if (clip_radius <= radius_clip) {
         radii[idx] = 0;
         return;
     }
 
     // CULLING STEP:
+    const int32_t radius = surfel_tile_radius(M0, M1, M2, mean2d, image_width, image_height);
     // mask out gaussians outside the image region
-    if (mean2d.x + radius <= 0 || mean2d.x - radius >= image_width ||
-        mean2d.y + radius <= 0 || mean2d.y - radius >= image_height) {
+    if (radius != INT_MAX &&
+        (double(mean2d.x) + radius <= 0 || double(mean2d.x) - radius >= image_width ||
+         double(mean2d.y) + radius <= 0 || double(mean2d.y) - radius >= image_height)) {
         radii[idx] = 0;  
         return;
     }
@@ -219,7 +221,7 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
     normal *= multipler;
 
     // write to outputs
-    radii[idx] = (int32_t)ceil(radius);
+    radii[idx] = radius;
     means2d[idx * 2] = mean2d.x;
     means2d[idx * 2 + 1] = mean2d.y;
     depths[idx] = mean_c.z;
