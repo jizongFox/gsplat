@@ -24,6 +24,8 @@ inline __device__ void compute_ray_transforms_aabb_vjp(
     vec2<T> &v_scale,
     vec3<T> &v_mean
 ) {
+    // Callers fold the center-depth adjoint into entry [2][2]. Add the
+    // projected-footprint center contribution to the same matrix adjoint.
     if (v_means2d[0] != 0 || v_means2d[1] != 0) {
         const T distance = ray_transforms[6] * ray_transforms[6] + ray_transforms[7] * ray_transforms[7] -
                            ray_transforms[8] * ray_transforms[8];
@@ -53,12 +55,13 @@ inline __device__ void compute_ray_transforms_aabb_vjp(
     }
 
     mat3<T> R = quat_to_rotmat(quat);
+    // P is K^T. Restore projection-row layout and chain to camera space.
     mat3<T> v_M = P * glm::transpose(_v_ray_transforms);
     mat3<T> W_t = glm::transpose(W);
     mat3<T> v_RS = W_t * v_M;
     vec3<T> v_tn = W_t * v_normals;
 
-    // dual visible
+    // Reuse the forward camera-facing sign for the normal gradient.
     vec3<T> tn = W * R[2];
     T cos = glm::dot(-tn, mean_c);
     T multiplier = cos > 0 ? 1 : -1;
