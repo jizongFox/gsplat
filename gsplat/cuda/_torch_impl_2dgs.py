@@ -74,17 +74,20 @@ def _fully_fused_projection_2dgs(
     # M_t = torch.einsum("...ij,...njk->...nik", Ks, torch.stack([t_u, t_v, P_c], dim=-1))
 
     # compute the AABB of gaussian
-    test = torch.tensor([1.0, 1.0, -1.0], device=means.device).reshape(
+    # the 1-sigma circle u^2 + v^2 = 1 has dual conic diag(1, 1, -1) in (u, v, w)
+    dual_conic_diag = torch.tensor([1.0, 1.0, -1.0], device=means.device).reshape(
         1, 1, 3
-    )  # this is in local tangent space
-    # represent a circle of gaussian. and try to project it into screen space.
-    d = (ray_transform_T[..., 2] * ray_transform_T[..., 2] * test).sum(dim=-1, keepdim=True)  # [C, N, 1]
-    # this is C22 of C_screen.
+    )
+    # its screen projection has dual conic S = M diag(1, 1, -1) M^T (M: ray transform)
+    S_22 = (ray_transform_T[..., 2] * ray_transform_T[..., 2] * dual_conic_diag).sum(
+        dim=-1, keepdim=True
+    )  # [C, N, 1]
 
-    valid = torch.abs(d) > eps
-    f = torch.where(valid, test / d, torch.zeros_like(test)).unsqueeze(
+    valid = torch.abs(S_22) > eps
+    f = torch.where(valid, dual_conic_diag / S_22, torch.zeros_like(dual_conic_diag)).unsqueeze(
         -1
     )  # (C, N, 3, 1)
+    # means2d = (S_02, S_12) / S_22; extents^2 = means2d^2 - (S_00, S_11) / S_22
     # b = ray_transform_T[..., :2] * ray_transform_T[..., 2:3]
     means2d = (ray_transform_T[..., :2] * ray_transform_T[..., 2:3] * f).sum(dim=-2)  # [C, N, 2]
 

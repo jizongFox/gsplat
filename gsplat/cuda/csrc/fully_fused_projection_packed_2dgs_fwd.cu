@@ -4,6 +4,8 @@
 #include "quat.cuh"
 #include "transform.cuh"
 
+#include <glm/gtc/matrix_access.hpp>
+
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 #include <cub/cub.cuh>
@@ -86,7 +88,7 @@ __global__ void fully_fused_projection_packed_fwd_2dgs_kernel(
     }
 
     vec2<T> mean2d;
-    mat3<T> ray_transform_T;
+    vec3<T> M_u, M_v, M_w; // rows of the ray transform
     T radius;
     vec3<T> normal;
     if (valid) {
@@ -102,28 +104,33 @@ __global__ void fully_fused_projection_packed_fwd_2dgs_kernel(
         // [R s_u t_u | R s_v t_v | R p_k + t]: maps (u, v, 1) to camera space
         mat3<T> uv_to_cam = mat3<T>(RS_camera[0], RS_camera[1], mean_c);
 
-        // K^T in GLM's column-major layout
-        mat3<T> K_T =
-            mat3<T>(Ks[0], 0.0, Ks[2], 0.0, Ks[4], Ks[5], 0.0, 0.0, 1.0);
-        // (K * uv_to_cam)^T; its columns are the ray transform's rows
-        ray_transform_T = glm::transpose(uv_to_cam) * K_T;
+        // K written row by row; GLM's constructor takes columns, so transpose
+        mat3<T> K = glm::transpose(
+            mat3<T>(Ks[0], 0.0  , Ks[2],
+                    0.0  , Ks[4], Ks[5],
+                    0.0  , 0.0  , 1.0));
+        mat3<T> ray_transform = K * uv_to_cam;
 
         // compute AABB
-        const vec3<T> M_u = ray_transform_T[0];
-        const vec3<T> M_v = ray_transform_T[1];
-        const vec3<T> M_w = ray_transform_T[2];
+        M_u = glm::row(ray_transform, 0);
+        M_v = glm::row(ray_transform, 1);
+        M_w = glm::row(ray_transform, 2);
 
-        const vec3<T> temp_point = vec3<T>(1.0f, 1.0f, -1.0f);
-        const T distance = sum(temp_point * M_w * M_w);
+        // dual conic S = M diag(1, 1, -1) M^T of the projected 1-sigma circle;
+        // see fully_fused_projection_2dgs_fwd.cu for the derivation
+        const vec3<T> dual_conic_diag = vec3<T>(1.0f, 1.0f, -1.0f);
+        const T S_22 = sum(dual_conic_diag * M_w * M_w);
 
-        if (distance == 0.0f)
+        if (S_22 == 0.0f)
             valid = false;
 
-        const vec3<T> f = (1 / distance) * temp_point;
+        // ellipse center: (S_02, S_12) / S_22
+        const vec3<T> f = (1 / S_22) * dual_conic_diag;
         mean2d = vec2<T>(sum(f * M_u * M_w), sum(f * M_v * M_w));
 
-        const vec2<T> temp = {sum(f * M_u * M_u), sum(f * M_v * M_v)};
-        const vec2<T> half_extend = mean2d * mean2d - temp;
+        // squared half width / height: mean2d^2 - (S_00, S_11) / S_22
+        const vec2<T> S_00_11_over_S_22 = {sum(f * M_u * M_u), sum(f * M_v * M_v)};
+        const vec2<T> half_extend = mean2d * mean2d - S_00_11_over_S_22;
         radius = (3.f * sqrt(max(1e-4, max(half_extend.x, half_extend.y))));
 
         if (radius <= radius_clip) {
@@ -175,15 +182,15 @@ __global__ void fully_fused_projection_packed_fwd_2dgs_kernel(
             means2d[thread_data * 2] = mean2d.x;
             means2d[thread_data * 2 + 1] = mean2d.y;
             depths[thread_data] = mean_c.z;
-            ray_transforms[thread_data * 9] = ray_transform_T[0][0];
-            ray_transforms[thread_data * 9 + 1] = ray_transform_T[0][1];
-            ray_transforms[thread_data * 9 + 2] = ray_transform_T[0][2];
-            ray_transforms[thread_data * 9 + 3] = ray_transform_T[1][0];
-            ray_transforms[thread_data * 9 + 4] = ray_transform_T[1][1];
-            ray_transforms[thread_data * 9 + 5] = ray_transform_T[1][2];
-            ray_transforms[thread_data * 9 + 6] = ray_transform_T[2][0];
-            ray_transforms[thread_data * 9 + 7] = ray_transform_T[2][1];
-            ray_transforms[thread_data * 9 + 8] = ray_transform_T[2][2];
+            ray_transforms[thread_data * 9] = M_u.x;
+            ray_transforms[thread_data * 9 + 1] = M_u.y;
+            ray_transforms[thread_data * 9 + 2] = M_u.z;
+            ray_transforms[thread_data * 9 + 3] = M_v.x;
+            ray_transforms[thread_data * 9 + 4] = M_v.y;
+            ray_transforms[thread_data * 9 + 5] = M_v.z;
+            ray_transforms[thread_data * 9 + 6] = M_w.x;
+            ray_transforms[thread_data * 9 + 7] = M_w.y;
+            ray_transforms[thread_data * 9 + 8] = M_w.z;
             normals[thread_data * 3] = normal.x;
             normals[thread_data * 3 + 1] = normal.y;
             normals[thread_data * 3 + 2] = normal.z;

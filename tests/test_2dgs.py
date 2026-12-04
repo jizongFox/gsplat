@@ -432,8 +432,8 @@ def test_projection_2dgs_degenerate_surfel_has_zero_radius():
     from gsplat.cuda._wrapper import fully_fused_projection_2dgs
 
     # The camera turns the surfel's first axis (scale 2) onto the view direction
-    # at depth 2, so the third row M_w of the ray transform is exactly (2, 0, 2) and the AABB
-    # distance sum((1, 1, -1) * M_w * M_w) is exactly 0.
+    # at depth 2, so the third row M_w of the ray transform is exactly (2, 0, 2) and the
+    # dual conic entry S_22 = sum((1, 1, -1) * M_w * M_w) is exactly 0.
     N = 1 << 20
     means = torch.tensor([[2.0, 0.0, 0.0]], device=device).repeat(N, 1)
     quats = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device).repeat(N, 1)

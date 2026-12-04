@@ -3,6 +3,8 @@
 #include "transform.cuh"
 #include "2dgs.cuh"
 
+#include <glm/gtc/matrix_access.hpp>
+
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 #include <cub/cub.cuh>
@@ -136,22 +138,15 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
     mat3<T> uv_to_cam = mat3<T>(RS_camera[0], RS_camera[1], mean_c);
 
     // projective transformation matrix: Camera -> Screen
-    // when write in this order, the matrix is actually K^T as glm will read it in column major order
-    // [Ks[0],  0,  0]
-    // [0,   Ks[4],  0]
-    // [Ks[2], Ks[5],  1]
-    mat3<T> K_T =
+    // Written row by row as on paper; GLM's constructor takes columns, so transpose.
+    mat3<T> K = glm::transpose(
         mat3<T>(Ks[0], 0.0  , Ks[2],
                 0.0  , Ks[4], Ks[5],
-                0.0  , 0.0  , 1.0);
+                0.0  , 0.0  , 1.0));
 
     // ray transform = [K R s_u t_u | K R s_v t_v | K (R p_k + t)]  (3x3)
     // maps splat q = (u, v, 1)^T to pixel (x * z, y * z, z)^T, with camera-space depth z.
-    // K_T holds K^T, so this computes the transpose:
-    // ray_transform_T = uv_to_cam^T * K^T = (K * uv_to_cam)^T.
-    // Its columns are the ray transform's rows M_u, M_v, M_w;
-    // writing them row-major makes ray_transforms store the ray transform itself.
-    mat3<T> ray_transform_T = glm::transpose(uv_to_cam) * K_T;
+    mat3<T> ray_transform = K * uv_to_cam;
     /**
      * ===============================================
      * Compute AABB
@@ -159,19 +154,21 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
      */
 
     // compute AABB
-    const vec3<T> M_u = ray_transform_T[0];  // first row of the ray transform: gives x * z
-    const vec3<T> M_v = ray_transform_T[1];  // second row of the ray transform: gives y * z
-    const vec3<T> M_w = ray_transform_T[2];  // third row of the ray transform: gives z
+    const vec3<T> M_u = glm::row(ray_transform, 0);  // gives x * z
+    const vec3<T> M_v = glm::row(ray_transform, 1);  // gives y * z
+    const vec3<T> M_w = glm::row(ray_transform, 2);  // gives z
 
-    // The AABB uses (1, 1, -1) as the diagonal of the local unit circle's
-    // dual conic. The point projection above uses (u, v, 1)^T.
-    const vec3<T> temp_point = vec3<T>(1.0f, 1.0f, -1.0f);
+    // The 1-sigma circle u^2 + v^2 = 1 has dual conic diag(1, 1, -1) in (u, v, w).
+    // Its projection to the screen has dual conic S = M diag(1, 1, -1) M^T, M the ray
+    // transform, so S_ij = sum(dual_conic_diag * M_i * M_j) with M_i in {M_u, M_v, M_w}.
+    // (vec3 * vec3 is component-wise in GLM.)
+    const vec3<T> dual_conic_diag = vec3<T>(1.0f, 1.0f, -1.0f);
 
     // ==============================================
     // Earlier point-sampling sketch for estimating the center and radius
     // ==============================================
-    // const vec3<T> mean_ray = glm::transpose(ray_transform_T) * vec3<T>(0.0f, 0.0f, -1.0f);
-    // const vec3<T> temp_point_ray = glm::transpose(ray_transform_T) * temp_point;
+    // const vec3<T> mean_ray = ray_transform * vec3<T>(0.0f, 0.0f, -1.0f);
+    // const vec3<T> temp_point_ray = ray_transform * vec3<T>(1.0f, 1.0f, -1.0f);
 
     // const vec2<T> mean2d = vec2<T>(mean_ray.x / mean_ray.z, mean_ray.y / mean_ray.z);
     // const vec2<T> half_extend_p = vec2<T>(temp_point_ray.x / temp_point_ray.z, temp_point_ray.y / temp_point_ray.z) - mean2d;
@@ -182,21 +179,29 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
     // ==============================================
     // this is purely resulted from algebraic manipulation
     // check here for details: https://github.com/hbb1/diff-surfel-rasterization/issues/8#issuecomment-2138069016
-    const T distance = sum(temp_point * M_w * M_w);
+    //
+    // S_22 = (R s_u t_u).z^2 + (R s_v t_v).z^2 - mean_c.z^2 (K's last row is (0, 0, 1)).
+    // S_22 < 0 when the circle lies in front of the camera (an ellipse on screen);
+    // S_22 = 0 when it touches the plane z = 0 and the projection is unbounded.
+    const T S_22 = sum(dual_conic_diag * M_w * M_w);
 
-    // ill-conditioned primitives will have distance = 0.0f, we ignore them
-    if (distance == 0.0f) {
+    // ill-conditioned primitives will have S_22 = 0.0f, we ignore them
+    if (S_22 == 0.0f) {
         radii[idx] = 0;
         return;
     }
 
-    const vec3<T> f = (1 / distance) * temp_point;
+    // ellipse center: (S_02, S_12) / S_22
+    const vec3<T> f = (1 / S_22) * dual_conic_diag;
     const vec2<T> mean2d = vec2<T>(sum(f * M_u * M_w), sum(f * M_v * M_w));
 
-    const vec2<T> temp = {sum(f * M_u * M_u), sum(f * M_v * M_v)};
-    const vec2<T> half_extend = mean2d * mean2d - temp;
+    // tangent lines x = a solve S_00 - 2 a S_02 + a^2 S_22 = 0, so the squared
+    // half width is mean2d.x^2 - S_00 / S_22 (same for y with S_11)
+    const vec2<T> S_00_11_over_S_22 = {sum(f * M_u * M_u), sum(f * M_v * M_v)};
+    const vec2<T> half_extend = mean2d * mean2d - S_00_11_over_S_22;
 
     // ==============================================
+    // half_extend is squared and in 1-sigma units; the radius covers 3 sigma
     const T radius =
         (3.f * sqrt(max(1e-4, max(half_extend.x, half_extend.y))));
 

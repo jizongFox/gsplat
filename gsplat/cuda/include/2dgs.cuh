@@ -14,7 +14,7 @@ inline __device__ void compute_ray_transforms_aabb_vjp(
     const T *v_means2d,
     const vec3<T> v_normals,
     const mat3<T> R,    // world-to-camera rotation
-    const mat3<T> K_T,  // K^T in GLM's column-major layout
+    const mat3<T> K,    // camera intrinsics
     const vec3<T> cam_pos,
     const vec3<T> mean_c,
     const vec4<T> quat,
@@ -27,9 +27,11 @@ inline __device__ void compute_ray_transforms_aabb_vjp(
     // Callers fold the center-depth adjoint into entry [2][2]. Add the
     // projected-footprint center contribution to the same matrix adjoint.
     if (v_means2d[0] != 0 || v_means2d[1] != 0) {
-        const T distance = ray_transforms[6] * ray_transforms[6] + ray_transforms[7] * ray_transforms[7] -
-                           ray_transforms[8] * ray_transforms[8];
-        const T f = 1 / (distance);
+        // mean2d = (S_02, S_12) / S_22 with the dual conic S = M diag(1, 1, -1) M^T;
+        // see fully_fused_projection_2dgs_fwd.cu. ray_transforms[6..8] is row M_w.
+        const T S_22 = ray_transforms[6] * ray_transforms[6] + ray_transforms[7] * ray_transforms[7] -
+                       ray_transforms[8] * ray_transforms[8];
+        const T f = 1 / (S_22);
         const T dpx_dT00 = f * ray_transforms[6];
         const T dpx_dT01 = f * ray_transforms[7];
         const T dpx_dT02 = -f * ray_transforms[8];
@@ -55,9 +57,11 @@ inline __device__ void compute_ray_transforms_aabb_vjp(
     }
 
     mat3<T> R_splat = quat_to_rotmat(quat);
-    // ray transform = K * uv_to_cam, uv_to_cam = [R s_u t_u | R s_v t_v | R p_k + t].
-    // Restore projection-row layout and chain to camera space: K^T * v_ray_transform.
-    mat3<T> v_uv_to_cam = K_T * glm::transpose(_v_ray_transforms);
+    // _v_ray_transforms[i][j] is dL/d(ray transform)_ij: it was filled from a
+    // row-major buffer, so as a GLM matrix it holds the transpose.
+    mat3<T> v_ray_transform = glm::transpose(_v_ray_transforms);
+    // ray transform = K * uv_to_cam, uv_to_cam = [R s_u t_u | R s_v t_v | R p_k + t]
+    mat3<T> v_uv_to_cam = glm::transpose(K) * v_ray_transform;
     mat3<T> R_T = glm::transpose(R);
     // columns: gradients of s_u t_u, s_v t_v and p_k in world space
     mat3<T> v_RS = R_T * v_uv_to_cam;
