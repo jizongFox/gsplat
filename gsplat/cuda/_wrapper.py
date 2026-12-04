@@ -1591,17 +1591,17 @@ def _grad_K_2dgs_reference(
     v_ray_transforms: Tensor,
     radii: Tensor,
 ) -> Tensor:
-    T = Ks.inverse().unsqueeze(1) @ ray_transforms
+    uv_to_cam = Ks.inverse().unsqueeze(1) @ ray_transforms
     visibility_filter = radii > 0
 
-    dM_dfx = torch.zeros_like(T)
-    dM_dfy = torch.zeros_like(T)
-    dM_dcx = torch.zeros_like(T)
-    dM_dcy = torch.zeros_like(T)
-    dM_dfx[:, :, :, 0] = T[:, :, 0]
-    dM_dfy[:, :, :, 1] = T[:, :, 1]
-    dM_dcx[:, :, :, 0] = T[:, :, 2]
-    dM_dcy[:, :, :, 1] = T[:, :, 2]
+    dM_dfx = torch.zeros_like(uv_to_cam)
+    dM_dfy = torch.zeros_like(uv_to_cam)
+    dM_dcx = torch.zeros_like(uv_to_cam)
+    dM_dcy = torch.zeros_like(uv_to_cam)
+    dM_dfx[:, :, :, 0] = uv_to_cam[:, :, 0]
+    dM_dfy[:, :, :, 1] = uv_to_cam[:, :, 1]
+    dM_dcx[:, :, :, 0] = uv_to_cam[:, :, 2]
+    dM_dcy[:, :, :, 1] = uv_to_cam[:, :, 2]
 
     dM_dK = torch.stack([dM_dfx, dM_dfy, dM_dcx, dM_dcy], dim=-1)
     dM_dK *= visibility_filter.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1).to(
@@ -1626,21 +1626,21 @@ def _grad_K_2dgs_direct(
     v_ray_transforms: Tensor,
     radii: Tensor,
 ) -> Tensor:
-    T = Ks.inverse().unsqueeze(1) @ ray_transforms
-    visible = (radii > 0).to(dtype=T.dtype)
+    uv_to_cam = Ks.inverse().unsqueeze(1) @ ray_transforms
+    visible = (radii > 0).to(dtype=uv_to_cam.dtype)
 
     grad_k = torch.empty(Ks.shape[0], 4, device=Ks.device, dtype=Ks.dtype)
     grad_k[:, 0] = (
-        (T[:, :, 0, :] * v_ray_transforms[:, :, 0, :]).sum(dim=-1) * visible
+        (uv_to_cam[:, :, 0, :] * v_ray_transforms[:, :, 0, :]).sum(dim=-1) * visible
     ).sum(dim=1)
     grad_k[:, 1] = (
-        (T[:, :, 1, :] * v_ray_transforms[:, :, 1, :]).sum(dim=-1) * visible
+        (uv_to_cam[:, :, 1, :] * v_ray_transforms[:, :, 1, :]).sum(dim=-1) * visible
     ).sum(dim=1)
     grad_k[:, 2] = (
-        (T[:, :, 2, :] * v_ray_transforms[:, :, 0, :]).sum(dim=-1) * visible
+        (uv_to_cam[:, :, 2, :] * v_ray_transforms[:, :, 0, :]).sum(dim=-1) * visible
     ).sum(dim=1)
     grad_k[:, 3] = (
-        (T[:, :, 2, :] * v_ray_transforms[:, :, 1, :]).sum(dim=-1) * visible
+        (uv_to_cam[:, :, 2, :] * v_ray_transforms[:, :, 1, :]).sum(dim=-1) * visible
     ).sum(dim=1)
 
     grad_K = torch.zeros_like(Ks)
@@ -1658,14 +1658,14 @@ def _grad_K_2dgs_packed_direct(
     ray_transforms: Tensor,
     v_ray_transforms: Tensor,
 ) -> Tensor:
-    T = Ks.inverse()[camera_ids] @ ray_transforms
+    uv_to_cam = Ks.inverse()[camera_ids] @ ray_transforms
 
     grad_k = torch.stack(
         [
-            (T[:, 0, :] * v_ray_transforms[:, 0, :]).sum(dim=-1),
-            (T[:, 1, :] * v_ray_transforms[:, 1, :]).sum(dim=-1),
-            (T[:, 2, :] * v_ray_transforms[:, 0, :]).sum(dim=-1),
-            (T[:, 2, :] * v_ray_transforms[:, 1, :]).sum(dim=-1),
+            (uv_to_cam[:, 0, :] * v_ray_transforms[:, 0, :]).sum(dim=-1),
+            (uv_to_cam[:, 1, :] * v_ray_transforms[:, 1, :]).sum(dim=-1),
+            (uv_to_cam[:, 2, :] * v_ray_transforms[:, 0, :]).sum(dim=-1),
+            (uv_to_cam[:, 2, :] * v_ray_transforms[:, 1, :]).sum(dim=-1),
         ],
         dim=-1,
     )
@@ -1755,14 +1755,14 @@ def _grad_K_2dgs_visible_single_camera(
     if not bool(visible.any()):
         return torch.zeros_like(Ks)
 
-    T = Ks.inverse().unsqueeze(1) @ ray_transforms[:, visible]
+    uv_to_cam = Ks.inverse().unsqueeze(1) @ ray_transforms[:, visible]
     v_ray_transforms = v_ray_transforms[:, visible]
 
     grad_k = torch.empty(Ks.shape[0], 4, device=Ks.device, dtype=Ks.dtype)
-    grad_k[:, 0] = (T[:, :, 0, :] * v_ray_transforms[:, :, 0, :]).sum(dim=(1, 2))
-    grad_k[:, 1] = (T[:, :, 1, :] * v_ray_transforms[:, :, 1, :]).sum(dim=(1, 2))
-    grad_k[:, 2] = (T[:, :, 2, :] * v_ray_transforms[:, :, 0, :]).sum(dim=(1, 2))
-    grad_k[:, 3] = (T[:, :, 2, :] * v_ray_transforms[:, :, 1, :]).sum(dim=(1, 2))
+    grad_k[:, 0] = (uv_to_cam[:, :, 0, :] * v_ray_transforms[:, :, 0, :]).sum(dim=(1, 2))
+    grad_k[:, 1] = (uv_to_cam[:, :, 1, :] * v_ray_transforms[:, :, 1, :]).sum(dim=(1, 2))
+    grad_k[:, 2] = (uv_to_cam[:, :, 2, :] * v_ray_transforms[:, :, 0, :]).sum(dim=(1, 2))
+    grad_k[:, 3] = (uv_to_cam[:, :, 2, :] * v_ray_transforms[:, :, 1, :]).sum(dim=(1, 2))
 
     grad_K = torch.zeros_like(Ks)
     grad_K[:, 0, 0] = grad_k[:, 0]
@@ -1935,7 +1935,7 @@ def fully_fused_projection_2dgs(
         - **radii**. The maximum radius of the projected Gaussians in pixel unit. Int32 tensor of shape [nnz].
         - **means2d**. Center of each projected footprint. [nnz, 2]
         - **depths**. Camera Z of the splat centers. [nnz]
-        - **ray_transforms**. Projection rows mapping (u, v, 1) to (px*z, py*z, z). [nnz, 3, 3]
+        - **ray_transforms**. Row-major ray transforms [K R s_u t_u | K R s_v t_v | K (R p_k + t)], mapping splat (u, v, 1) to pixel (x * z, y * z, z). [nnz, 3, 3]
         - **normals**. Camera-space normals, flipped to face the camera. [nnz, 3]
 
         If `packed` is False:
@@ -1943,7 +1943,7 @@ def fully_fused_projection_2dgs(
         - **radii**. The maximum radius of the projected Gaussians in pixel unit. Int32 tensor of shape [C, N].
         - **means2d**. Center of each projected footprint. [C, N, 2]
         - **depths**. Camera Z of the splat centers. [C, N]
-        - **ray_transforms**. Projection rows mapping (u, v, 1) to (px*z, py*z, z). [C, N, 3, 3]
+        - **ray_transforms**. Row-major ray transforms [K R s_u t_u | K R s_v t_v | K (R p_k + t)], mapping splat (u, v, 1) to pixel (x * z, y * z, z). [C, N, 3, 3]
         - **normals**. Camera-space normals, flipped to face the camera. [C, N, 3]
 
     """
@@ -2365,7 +2365,7 @@ def rasterize_to_pixels_2dgs(
 
     Args:
         means2d: Projected Gaussian means. [C, N, 2] if packed is False, [nnz, 2] if packed is True.
-        ray_transforms: transformation matrices that transforms xy-planes in pixel spaces into splat coordinates. [C, N, 3, 3] if packed is False, [nnz, 3, 3] if packed is True.
+        ray_transforms: row-major ray transforms [K R s_u t_u | K R s_v t_v | K (R p_k + t)], mapping splat (u, v, 1) to pixel (x * z, y * z, z). [C, N, 3, 3] if packed is False, [nnz, 3, 3] if packed is True.
         colors: Gaussian colors or ND features. [C, N, channels] if packed is False, [nnz, channels] if packed is True.
         opacities: Gaussian opacities that support per-view values. [C, N] if packed is False, [nnz] if packed is True.
         normals: The normals in camera space. [C, N, 3] if packed is False, [nnz, 3] if packed is True.
@@ -2509,7 +2509,7 @@ def rasterize_to_indices_in_range_2dgs(
         range_end: The end batch of Gaussians to be rasterized (exclusive).
         transmittances: Currently transmittances. [C, image_height, image_width]
         means2d: Projected Gaussian means. [C, N, 2]
-        ray_transforms: transformation matrices that transforms xy-planes in pixel spaces into splat coordinates. [C, N, 3, 3]
+        ray_transforms: row-major ray transforms [K R s_u t_u | K R s_v t_v | K (R p_k + t)], mapping splat (u, v, 1) to pixel (x * z, y * z, z). [C, N, 3, 3]
         opacities: Gaussian opacities that support per-view values. [C, N]
         image_width: Image width.
         image_height: Image height.

@@ -124,8 +124,8 @@ __device__ inline bool cb_derive_q_from_ray_transform(
     OutT &q01,
     OutT &q11
 ) {
-    // Build the dual conic S from ray transform rows (u, v, w) using
-    // S = M * diag(1, 1, -1) * M^T, where M stores rows of KWH.
+    // Build the dual conic S from ray transform rows M_u, M_v, M_w (loaded as u*, v*, w*) using
+    // S = M * diag(1, 1, -1) * M^T, where M is the ray transform.
     const OutT u0 = static_cast<OutT>(ray_transform[0]);
     const OutT u1 = static_cast<OutT>(ray_transform[1]);
     const OutT u2 = static_cast<OutT>(ray_transform[2]);

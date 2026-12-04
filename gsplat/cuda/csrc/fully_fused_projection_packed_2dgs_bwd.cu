@@ -84,7 +84,8 @@ __global__ void fully_fused_projection_packed_bwd_2dgs_kernel(
 
     vec4<T> quat = glm::make_vec4(quats + gid * 4);
     vec2<T> scale = glm::make_vec2(scales + gid * 3);
-    mat3<T> P = mat3<T>(Ks[0], 0.0, Ks[2], 0.0, Ks[4], Ks[5], 0.0, 0.0, 1.0);
+    // K^T in GLM's column-major layout
+    mat3<T> K_T = mat3<T>(Ks[0], 0.0, Ks[2], 0.0, Ks[4], Ks[5], 0.0, 0.0, 1.0);
 
     mat3<T> _v_ray_transforms = mat3<T>(
         v_ray_transforms[0],
@@ -110,7 +111,7 @@ __global__ void fully_fused_projection_packed_bwd_2dgs_kernel(
         v_means2d,
         v_normal,
         R,
-        P,
+        K_T,
         t,
         mean_c,
         quat,

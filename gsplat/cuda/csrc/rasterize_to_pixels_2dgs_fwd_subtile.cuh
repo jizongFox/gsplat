@@ -54,19 +54,19 @@ template <typename S> struct UvCorner {
 
 template <typename S>
 inline __device__ UvCorner<S> uv_corner(
-    const vec3<S> u_M, const vec3<S> v_M, const vec3<S> w_M, const S px, const S py
+    const vec3<S> M_u, const vec3<S> M_v, const vec3<S> M_w, const S px, const S py
 ) {
     // the per-pixel formula of surfel_alpha
-    const vec3<S> h_u = px * w_M - u_M;
-    const vec3<S> h_v = py * w_M - v_M;
+    const vec3<S> h_u = px * M_w - M_u;
+    const vec3<S> h_v = py * M_w - M_v;
     const vec3<S> rc = glm::cross(h_u, h_v);
     // each ray_cross component is a difference of products of h components,
     // which are themselves rounded: a few ulps of |h_u| |h_v|, and of the
     // magnitude of the products forming h
-    const S hu = fabsf(px) * (fabsf(w_M.x) + fabsf(w_M.y) + fabsf(w_M.z)) +
-                 fabsf(u_M.x) + fabsf(u_M.y) + fabsf(u_M.z);
-    const S hv = fabsf(py) * (fabsf(w_M.x) + fabsf(w_M.y) + fabsf(w_M.z)) +
-                 fabsf(v_M.x) + fabsf(v_M.y) + fabsf(v_M.z);
+    const S hu = fabsf(px) * (fabsf(M_w.x) + fabsf(M_w.y) + fabsf(M_w.z)) +
+                 fabsf(M_u.x) + fabsf(M_u.y) + fabsf(M_u.z);
+    const S hv = fabsf(py) * (fabsf(M_w.x) + fabsf(M_w.y) + fabsf(M_w.z)) +
+                 fabsf(M_v.x) + fabsf(M_v.y) + fabsf(M_v.z);
     UvCorner<S> c;
     c.z = rc.z;
     c.err = 16.f * 5.9604645e-8f * hu * hv; // 16 ulps of the product bound
@@ -123,16 +123,16 @@ inline __device__ bool quad_near_origin(
 template <typename S>
 inline __device__ uint32_t subtile_mask_2dgs(
     const vec3<S> xy_opac,
-    const vec3<S> u_M,
-    const vec3<S> v_M,
-    const vec3<S> w_M,
+    const vec3<S> M_u,
+    const vec3<S> M_v,
+    const vec3<S> M_w,
     const S tile_x0,
     const S tile_y0
 ) {
-    if (!isfinite(xy_opac.x) || !isfinite(xy_opac.y) || !isfinite(u_M.x) ||
-        !isfinite(u_M.y) || !isfinite(u_M.z) || !isfinite(v_M.x) ||
-        !isfinite(v_M.y) || !isfinite(v_M.z) || !isfinite(w_M.x) ||
-        !isfinite(w_M.y) || !isfinite(w_M.z)) {
+    if (!isfinite(xy_opac.x) || !isfinite(xy_opac.y) || !isfinite(M_u.x) ||
+        !isfinite(M_u.y) || !isfinite(M_u.z) || !isfinite(M_v.x) ||
+        !isfinite(M_v.y) || !isfinite(M_v.z) || !isfinite(M_w.x) ||
+        !isfinite(M_w.y) || !isfinite(M_w.z)) {
         return 0xffu;
     }
     const S opac = xy_opac.z;
@@ -164,7 +164,7 @@ inline __device__ uint32_t subtile_mask_2dgs(
 #pragma unroll
         for (uint32_t col = 0; col <= SUB_COLS; ++col) {
             cur[col] = uv_corner<S>(
-                u_M, v_M, w_M, tile_x0 + (S)grid_x(col), tile_y0 + (S)grid_y(row)
+                M_u, M_v, M_w, tile_x0 + (S)grid_x(col), tile_y0 + (S)grid_y(row)
             );
         }
         if (row > 0) {
@@ -205,7 +205,7 @@ inline __device__ uint32_t subtile_mask_2dgs(
 }
 
 // Unlike the 3DGS subtile kernel, colours are not staged in shared memory:
-// with the three ray-transform rows per entry the batch already takes 17 KB,
+// with the three ray transform rows M_u, M_v, M_w per entry the batch already takes 17 KB,
 // and staging 1-16 channels was slower or equal on every measured case (water2
 // surfels, 1280x720 and 3840x2160).
 } // namespace subtile_fwd_2dgs
@@ -295,9 +295,9 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
 
     __shared__ int32_t id_batch[THREADS];
     __shared__ vec3<S> xy_opacity_batch[THREADS];
-    __shared__ vec3<S> u_Ms_batch[THREADS];
-    __shared__ vec3<S> v_Ms_batch[THREADS];
-    __shared__ vec3<S> w_Ms_batch[THREADS];
+    __shared__ vec3<S> M_u_batch[THREADS];
+    __shared__ vec3<S> M_v_batch[THREADS];
+    __shared__ vec3<S> M_w_batch[THREADS];
     __shared__ uint8_t mask_batch[THREADS];
     __shared__ uint16_t hits[SUBTILES][THREADS]; // per-warp hit list of entries
 
@@ -322,16 +322,16 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
             id_batch[tr] = g;
             const vec2<S> xy = means2d[g];
             const vec3<S> xy_opac = {xy.x, xy.y, opacities[g]};
-            const S *M = ray_transforms + g * 9;
-            const vec3<S> u_M = {M[0], M[1], M[2]};
-            const vec3<S> v_M = {M[3], M[4], M[5]};
-            const vec3<S> w_M = {M[6], M[7], M[8]};
+            const S *ray_transform = ray_transforms + g * 9;
+            const vec3<S> M_u = {ray_transform[0], ray_transform[1], ray_transform[2]};
+            const vec3<S> M_v = {ray_transform[3], ray_transform[4], ray_transform[5]};
+            const vec3<S> M_w = {ray_transform[6], ray_transform[7], ray_transform[8]};
             xy_opacity_batch[tr] = xy_opac;
-            u_Ms_batch[tr] = u_M;
-            v_Ms_batch[tr] = v_M;
-            w_Ms_batch[tr] = w_M;
+            M_u_batch[tr] = M_u;
+            M_v_batch[tr] = M_v;
+            M_w_batch[tr] = M_w;
             mask_batch[tr] = (uint8_t)subtile_mask_2dgs<S>(
-                xy_opac, u_M, v_M, w_M, tile_x0, tile_y0
+                xy_opac, M_u, M_v, M_w, tile_x0, tile_y0
             );
         }
         block.sync();
@@ -347,8 +347,8 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
             // the default kernel's per-pixel step (raster_alpha_2dgs.cuh)
             S alpha;
             if (!surfel_alpha<S>(
-                    xy_opacity_batch[t], u_Ms_batch[t], v_Ms_batch[t],
-                    w_Ms_batch[t], px, py, alpha
+                    xy_opacity_batch[t], M_u_batch[t], M_v_batch[t],
+                    M_w_batch[t], px, py, alpha
                 )) {
                 continue;
             }

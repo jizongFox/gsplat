@@ -13,8 +13,8 @@ inline __device__ void compute_ray_transforms_aabb_vjp(
     const T *ray_transforms,
     const T *v_means2d,
     const vec3<T> v_normals,
-    const mat3<T> W,
-    const mat3<T> P,
+    const mat3<T> R,    // world-to-camera rotation
+    const mat3<T> K_T,  // K^T in GLM's column-major layout
     const vec3<T> cam_pos,
     const vec3<T> mean_c,
     const vec4<T> quat,
@@ -54,24 +54,26 @@ inline __device__ void compute_ray_transforms_aabb_vjp(
         _v_ray_transforms[2][2] += v_means2d[0] * dpx_dT32 + v_means2d[1] * dpy_dT32;
     }
 
-    mat3<T> R = quat_to_rotmat(quat);
-    // P is K^T. Restore projection-row layout and chain to camera space.
-    mat3<T> v_M = P * glm::transpose(_v_ray_transforms);
-    mat3<T> W_t = glm::transpose(W);
-    mat3<T> v_RS = W_t * v_M;
-    vec3<T> v_tn = W_t * v_normals;
+    mat3<T> R_splat = quat_to_rotmat(quat);
+    // ray transform = K * uv_to_cam, uv_to_cam = [R s_u t_u | R s_v t_v | R p_k + t].
+    // Restore projection-row layout and chain to camera space: K^T * v_ray_transform.
+    mat3<T> v_uv_to_cam = K_T * glm::transpose(_v_ray_transforms);
+    mat3<T> R_T = glm::transpose(R);
+    // columns: gradients of s_u t_u, s_v t_v and p_k in world space
+    mat3<T> v_RS = R_T * v_uv_to_cam;
+    vec3<T> v_tn = R_T * v_normals;
 
     // Reuse the forward camera-facing sign for the normal gradient.
-    vec3<T> tn = W * R[2];
+    vec3<T> tn = R * R_splat[2];
     T cos = glm::dot(-tn, mean_c);
     T multiplier = cos > 0 ? 1 : -1;
     v_tn *= multiplier;
 
-    mat3<T> v_R = mat3<T>(v_RS[0] * scale[0], v_RS[1] * scale[1], v_tn);
+    mat3<T> v_R_splat = mat3<T>(v_RS[0] * scale[0], v_RS[1] * scale[1], v_tn);
 
-    quat_to_rotmat_vjp<T>(quat, v_R, v_quat);
-    v_scale[0] += (T)glm::dot(v_RS[0], R[0]);
-    v_scale[1] += (T)glm::dot(v_RS[1], R[1]);
+    quat_to_rotmat_vjp<T>(quat, v_R_splat, v_quat);
+    v_scale[0] += (T)glm::dot(v_RS[0], R_splat[0]);
+    v_scale[1] += (T)glm::dot(v_RS[1], R_splat[1]);
 
     v_mean += v_RS[2];
 }

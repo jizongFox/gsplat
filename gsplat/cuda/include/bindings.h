@@ -384,7 +384,7 @@ std::tuple<
 rasterize_to_pixels_fwd_2dgs_tensor(
     // Gaussian parameters
     const torch::Tensor &means2d,   // [C, N, 2] or [nnz, 2]
-    const torch::Tensor &ray_transforms,    // [C, N, 3] or [nnz, 3]
+    const torch::Tensor &ray_transforms,    // [C, N, 3, 3] or [nnz, 3, 3]
     const torch::Tensor &colors,    // [C, N, channels] or [nnz, channels]
     const torch::Tensor &opacities, // [C, N]  or [nnz]
     const torch::Tensor &normals,   // [C, N, 3] or [nnz, 3]

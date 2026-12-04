@@ -12,28 +12,28 @@ namespace gsplat {
 // raster_alpha.cuh. The backward in rasterize_to_pixels_2dgs_bwd.cu repeats it.
 //
 // The weight is the smaller of the ray-splat intersection |s|^2 in the splat's
-// (u, v) frame (u_M, v_M, w_M: rows of ray_transforms) and the screen-space
+// (u, v) frame (M_u, M_v, M_w: rows of the ray transform) and the screen-space
 // low-pass FILTER_INV_SQUARE |p - mean2d|^2; alpha is clamped to MAX_ALPHA.
 // Returns false where the surfel is skipped: a ray parallel to the splat
 // (ray_cross.z == 0), negative sigma, or alpha below ALPHA_THRESHOLD.
 template <typename S>
 inline __device__ bool surfel_alpha(
     const vec3<S> xy_opac,
-    const vec3<S> u_M,
-    const vec3<S> v_M,
-    const vec3<S> w_M,
+    const vec3<S> M_u,
+    const vec3<S> M_v,
+    const vec3<S> M_w,
     const S px,
     const S py,
     S &alpha
 ) {
     // homogeneous planes of the pixel's ray in the splat's (u, v) frame; their
     // cross product is the intersection
-    const vec3<S> h_u = px * w_M - u_M;
-    const vec3<S> h_v = py * w_M - v_M;
+    const vec3<S> h_u = px * M_w - M_u;
+    const vec3<S> h_v = py * M_w - M_v;
     // For q = (u, v, 1)^T, dot(h_u, q) = dot(h_v, q) = 0 forms a 2x2
     // system in (u, v). Its determinant h_u.x * h_v.y - h_u.y * h_v.x
     // is ray_cross.z, the homogeneous scale used to recover the hit.
-    // The camera-space hit depth is dot(w_M, q) at that solution.
+    // The camera-space hit depth is dot(M_w, q) at that solution.
     const vec3<S> ray_cross = glm::cross(h_u, h_v);
     if (ray_cross.z == 0.0) {
         return false;

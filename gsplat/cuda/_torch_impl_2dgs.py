@@ -39,12 +39,14 @@ def _fully_fused_projection_2dgs(
     multiplier = torch.where(cos > 0, torch.tensor(1.0), torch.tensor(-1.0))
     normals *= multiplier
 
-    # ray transform matrix, omitting the z rotation
-    T_cl = torch.cat([RS_cl[..., :2], means_c[..., None]], dim=-1)  # [C, N, 3, 3]
-    T_sl = torch.einsum("cij,cnjk->cnik", Ks[:, :3, :3], T_cl)  # [C, N, 3, 3]
-    # in paper notation M = (WH)^T
-    # later h_u = M @ h_x, h_v = M @ h_y (from space space to local tangent space)
-    M = torch.transpose(T_sl, -1, -2)  # [C, N, 3, 3]
+    # [R s_u t_u | R s_v t_v | R p_k + t]: maps (u, v, 1) to camera space
+    uv_to_cam = torch.cat([RS_cl[..., :2], means_c[..., None]], dim=-1)  # [C, N, 3, 3]
+    # ray transform [K R s_u t_u | K R s_v t_v | K (R p_k + t)]:
+    # maps (u, v, 1) to pixel (x * z, y * z, z)
+    ray_transform = torch.einsum("cij,cnjk->cnik", Ks[:, :3, :3], uv_to_cam)  # [C, N, 3, 3]
+    # Returned transposed: columns of ray_transform_T are the rows M_u, M_v, M_w of
+    # the ray transform. The CUDA kernels return the ray transform itself.
+    ray_transform_T = torch.transpose(ray_transform, -1, -2)  # [C, N, 3, 3]
 
     t_u = RS_cl[..., 0]
     t_v = RS_cl[..., 1]
@@ -66,35 +68,28 @@ def _fully_fused_projection_2dgs(
 
     # M_t = Ks @ T_cl2
     # M_t2 = torch.einsum("cij,cnjk->cnik", Ks, T_cl2)
-    # assert torch.allclose(M_t.transpose(-1, -2), M)
-    # assert torch.allclose(M_t2.transpose(-1, -2), M)
+    # assert torch.allclose(M_t.transpose(-1, -2), ray_transform_T)
+    # assert torch.allclose(M_t2.transpose(-1, -2), ray_transform_T)
 
     # M_t = torch.einsum("...ij,...njk->...nik", Ks, torch.stack([t_u, t_v, P_c], dim=-1))
-
-    # M:
-    # [
-    # s_u K t_u,
-    # s_v K t_v,
-    # K P_mean
-    # ]
 
     # compute the AABB of gaussian
     test = torch.tensor([1.0, 1.0, -1.0], device=means.device).reshape(
         1, 1, 3
     )  # this is in local tangent space
     # represent a circle of gaussian. and try to project it into screen space.
-    d = (M[..., 2] * M[..., 2] * test).sum(dim=-1, keepdim=True)  # [C, N, 1]
+    d = (ray_transform_T[..., 2] * ray_transform_T[..., 2] * test).sum(dim=-1, keepdim=True)  # [C, N, 1]
     # this is C22 of C_screen.
 
     valid = torch.abs(d) > eps
     f = torch.where(valid, test / d, torch.zeros_like(test)).unsqueeze(
         -1
     )  # (C, N, 3, 1)
-    # b = M[..., :2] * M[..., 2:3]
-    means2d = (M[..., :2] * M[..., 2:3] * f).sum(dim=-2)  # [C, N, 2]
+    # b = ray_transform_T[..., :2] * ray_transform_T[..., 2:3]
+    means2d = (ray_transform_T[..., :2] * ray_transform_T[..., 2:3] * f).sum(dim=-2)  # [C, N, 2]
 
     extents = torch.sqrt(
-        means2d**2 - (M[..., :2] * M[..., :2] * f).sum(dim=-2)
+        means2d**2 - (ray_transform_T[..., :2] * ray_transform_T[..., :2] * f).sum(dim=-2)
     )  # [C, N, 2]
 
     depths = means_c[..., 2]  # [C, N]
@@ -111,7 +106,7 @@ def _fully_fused_projection_2dgs(
     )
     radius[~inside] = 0.0
     radii = radius.int()
-    return radii, means2d, depths, M, normals, T_cl2
+    return radii, means2d, depths, ray_transform_T, normals, T_cl2
 
 
 def accumulate_2dgs(
@@ -133,7 +128,8 @@ def accumulate_2dgs(
 
     Args:
         means2d: Gaussian means in 2D. [C, N, 2]
-        ray_transforms: transformation matrices that transform rays in pixel space into splat's local frame. [C, N, 3, 3]
+        ray_transforms: row-major ray transforms [K R s_u t_u | K R s_v t_v | K (R p_k + t)],
+            mapping splat (u, v, 1) to pixel (x * z, y * z, z). [C, N, 3, 3]
         opacities: Per-view Gaussian opacities (for example, when antialiasing is enabled, Gaussian in
             each view would efficiently have different opacity). [C, N]
         colors: Per-view Gaussian colors. Supports N-D features. [C, N, channels]
@@ -167,17 +163,13 @@ def accumulate_2dgs(
     pixel_coords = torch.stack([pixel_ids_x, pixel_ids_y], dim=-1)  # [M, 2]
     deltas = pixel_coords - means2d[camera_ids, gaussian_ids]  # [M, 2]
 
-    M = ray_transforms[camera_ids, gaussian_ids]  # [M, 3, 3]
+    ray_transform = ray_transforms[camera_ids, gaussian_ids]  # [M, 3, 3]
 
-    # M:
-    # [
-    # s_u K t_u,
-    # s_v K t_v,
-    # K P_mean
-    # ]
+    # ray transform: [K R s_u t_u | K R s_v t_v | K (R p_k + t)]
+    # rows M_u, M_v, M_w map (u, v, 1) to x * z, y * z, z
 
-    h_u = -M[..., 0, :3] + M[..., 2, :3] * pixel_ids_x[..., None]  # [M, 3] (-1, 0, x)
-    h_v = -M[..., 1, :3] + M[..., 2, :3] * pixel_ids_y[..., None]  # [M, 3] (0, -1, y)
+    h_u = -ray_transform[..., 0, :3] + ray_transform[..., 2, :3] * pixel_ids_x[..., None]  # [M, 3] (-1, 0, x)
+    h_v = -ray_transform[..., 1, :3] + ray_transform[..., 2, :3] * pixel_ids_y[..., None]  # [M, 3] (0, -1, y)
     tmp = torch.cross(h_u, h_v, dim=-1)
     us = tmp[..., 0] / tmp[..., 2]
     vs = tmp[..., 1] / tmp[..., 2]

@@ -344,7 +344,7 @@ def test_projection_2dgs(test_data):
     )
     _ray_transforms = _ray_transforms.permute(
         (0, 1, 3, 2)
-    )  # TODO(WZ): Figure out why do we need to permute here
+    )  # the torch reference returns the transposed ray transform
 
     radii, means2d, depths, ray_transforms, normals = fully_fused_projection_2dgs(
         means, quats, scales, viewmats, Ks, width, height
@@ -432,8 +432,8 @@ def test_projection_2dgs_degenerate_surfel_has_zero_radius():
     from gsplat.cuda._wrapper import fully_fused_projection_2dgs
 
     # The camera turns the surfel's first axis (scale 2) onto the view direction
-    # at depth 2, so the third row of KWH is exactly (2, 0, 2) and the AABB
-    # distance sum((1, 1, -1) * M2 * M2) is exactly 0.
+    # at depth 2, so the third row M_w of the ray transform is exactly (2, 0, 2) and the AABB
+    # distance sum((1, 1, -1) * M_w * M_w) is exactly 0.
     N = 1 << 20
     means = torch.tensor([[2.0, 0.0, 0.0]], device=device).repeat(N, 1)
     quats = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device).repeat(N, 1)

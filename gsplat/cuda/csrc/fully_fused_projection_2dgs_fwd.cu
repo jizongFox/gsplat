@@ -40,7 +40,9 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
     int32_t *__restrict__ radii, // [C, N]   The maximum radius of the projected Gaussians in pixel unit. Int32 tensor of shape [C, N].
     T *__restrict__ means2d,     // [C, N, 2] 2D means of the projected Gaussians.
     T *__restrict__ depths,      // [C, N] The z-depth of the projected Gaussians.
-    T *__restrict__ ray_transforms,      // [C, N, 3, 3] Transformation matrices that transform xy-planes in pixel spaces into splat coordinates (WH)^T in equation (9) in paper
+    T *__restrict__ ray_transforms,      // [C, N, 3, 3] Row-major ray transform (equation (9) in paper, 3x3 form):
+                                         //   [K R s_u t_u | K R s_v t_v | K (R p_k + t)]
+                                         //   maps splat (u, v, 1) to pixel (x * z, y * z, z); rows are M_u, M_v, M_w
     T *__restrict__ normals      // [C, N, 3] The normals in camera spaces.
 ) {
 
@@ -92,25 +94,22 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
 
     /**
      * ===============================================
-     * Build ray transformation matrix from Primitive to Camera
-     * in the original paper, q_ray [xz, yz, z, 1] = WH * q_uv : [u,v,1,1]
-     * 
-     * RS_camera holds the scaled splat axes in camera coordinates.
-
-     * Since H matrix (4x4) is defined as:
-     * [v_x v_y 0_vec3  mean_w]
-     * [0   0   0       1]
-     * 
-     * The linear part of the point transform uses [R⋅v_x R⋅v_y 0].
-     * RS_camera also carries a third column for the normal.
+     * Build the ray transform from splat (u, v) to pixel
      *
-     * This gives the "affine rotation component" from uv to camera space as RS_camera
+     * R, t: world-to-camera rotation / translation
+     * t_u, t_v: unit tangent vectors of the splat in world space; s_u, s_v: scales
+     * p_k: splat center in world space
      *
-     * the final addition component will be mean_c, which is the center of primitive in camera space, as
-     * q_cam = u * RS_camera[0] + v * RS_camera[1] + mean_c
+     * RS_camera = [R s_u t_u | R s_v t_v | R t_w] holds the scaled splat axes in
+     * camera coordinates. Its third column is the normal direction, not used for (u, v).
      *
-     * Like with homogeneous coordinates. if we encode incoming 2d points as [u,v,1], we can have:
-     * q_cam = [RS_camera[0,1] | mean_c] * [u,v,1] 
+     * mean_c = R p_k + t is the splat center in camera space, so a splat point is
+     * q_cam = u * R s_u t_u + v * R s_v t_v + mean_c
+     *       = uv_to_cam * (u, v, 1)^T,   uv_to_cam = [R s_u t_u | R s_v t_v | R p_k + t]
+     *
+     * Applying K gives the ray transform:
+     * (x * z, y * z, z)^T = K * uv_to_cam * (u, v, 1)^T
+     * ray transform = K * uv_to_cam = [K R s_u t_u | K R s_v t_v | K (R p_k + t)]
      * ===============================================
     */
 
@@ -133,25 +132,26 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
                 0.0      , scales[1], 0.0,
                 0.0      , 0.0      , 1.0);
 
-    mat3<T> WH = mat3<T>(RS_camera[0], RS_camera[1], mean_c);
+    // [R s_u t_u | R s_v t_v | R p_k + t]: maps (u, v, 1) to camera space
+    mat3<T> uv_to_cam = mat3<T>(RS_camera[0], RS_camera[1], mean_c);
 
     // projective transformation matrix: Camera -> Screen
     // when write in this order, the matrix is actually K^T as glm will read it in column major order
     // [Ks[0],  0,  0]
     // [0,   Ks[4],  0]
     // [Ks[2], Ks[5],  1]
-    mat3<T> world_2_pix =
+    mat3<T> K_T =
         mat3<T>(Ks[0], 0.0  , Ks[2],
                 0.0  , Ks[4], Ks[5],
                 0.0  , 0.0  , 1.0);
 
-    // WH = [R⋅v_x, R⋅v_y, mean_c] maps q = (u, v, 1)^T to camera space.
-    // (K * WH) * q = (px * z, py * z, z)^T, with camera-space depth z.
-    // here is the issue, world_2_pix is actually K^T
-    // M is thus (KWH)^T = (WH)^T * K^T = (WH)^T * world_2_pix
-    // GLM stores M by columns. The ray_transforms tensor writes those
-    // columns as the rows of K * WH, in the order u_M, v_M, w_M.
-    mat3<T> M = glm::transpose(WH) * world_2_pix;
+    // ray transform = [K R s_u t_u | K R s_v t_v | K (R p_k + t)]  (3x3)
+    // maps splat q = (u, v, 1)^T to pixel (x * z, y * z, z)^T, with camera-space depth z.
+    // K_T holds K^T, so this computes the transpose:
+    // ray_transform_T = uv_to_cam^T * K^T = (K * uv_to_cam)^T.
+    // Its columns are the ray transform's rows M_u, M_v, M_w;
+    // writing them row-major makes ray_transforms store the ray transform itself.
+    mat3<T> ray_transform_T = glm::transpose(uv_to_cam) * K_T;
     /**
      * ===============================================
      * Compute AABB
@@ -159,9 +159,9 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
      */
 
     // compute AABB
-    const vec3<T> M0 = vec3<T>(M[0][0], M[0][1], M[0][2]);  // the first column of KWH^T, thus first row of KWH
-    const vec3<T> M1 = vec3<T>(M[1][0], M[1][1], M[1][2]);  // the second column of KWH^T, thus second row of KWH
-    const vec3<T> M2 = vec3<T>(M[2][0], M[2][1], M[2][2]);  // the third column of KWH^T, thus third row of KWH
+    const vec3<T> M_u = ray_transform_T[0];  // first row of the ray transform: gives x * z
+    const vec3<T> M_v = ray_transform_T[1];  // second row of the ray transform: gives y * z
+    const vec3<T> M_w = ray_transform_T[2];  // third row of the ray transform: gives z
 
     // The AABB uses (1, 1, -1) as the diagonal of the local unit circle's
     // dual conic. The point projection above uses (u, v, 1)^T.
@@ -170,8 +170,8 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
     // ==============================================
     // Earlier point-sampling sketch for estimating the center and radius
     // ==============================================
-    // const vec3<T> mean_ray = glm::transpose(M) * vec3<T>(0.0f, 0.0f, -1.0f);
-    // const vec3<T> temp_point_ray = glm::transpose(M) * temp_point;
+    // const vec3<T> mean_ray = glm::transpose(ray_transform_T) * vec3<T>(0.0f, 0.0f, -1.0f);
+    // const vec3<T> temp_point_ray = glm::transpose(ray_transform_T) * temp_point;
 
     // const vec2<T> mean2d = vec2<T>(mean_ray.x / mean_ray.z, mean_ray.y / mean_ray.z);
     // const vec2<T> half_extend_p = vec2<T>(temp_point_ray.x / temp_point_ray.z, temp_point_ray.y / temp_point_ray.z) - mean2d;
@@ -182,7 +182,7 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
     // ==============================================
     // this is purely resulted from algebraic manipulation
     // check here for details: https://github.com/hbb1/diff-surfel-rasterization/issues/8#issuecomment-2138069016
-    const T distance = sum(temp_point * M2 * M2);
+    const T distance = sum(temp_point * M_w * M_w);
 
     // ill-conditioned primitives will have distance = 0.0f, we ignore them
     if (distance == 0.0f) {
@@ -191,9 +191,9 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
     }
 
     const vec3<T> f = (1 / distance) * temp_point;
-    const vec2<T> mean2d = vec2<T>(sum(f * M0 * M2), sum(f * M1 * M2));
+    const vec2<T> mean2d = vec2<T>(sum(f * M_u * M_w), sum(f * M_v * M_w));
 
-    const vec2<T> temp = {sum(f * M0 * M0), sum(f * M1 * M1)};
+    const vec2<T> temp = {sum(f * M_u * M_u), sum(f * M_v * M_v)};
     const vec2<T> half_extend = mean2d * mean2d - temp;
 
     // ==============================================
@@ -225,16 +225,16 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
     means2d[idx * 2 + 1] = mean2d.y;
     depths[idx] = mean_c.z;
 
-    // row major storing (KWH)
-    ray_transforms[idx * 9] = M0.x;
-    ray_transforms[idx * 9 + 1] = M0.y;
-    ray_transforms[idx * 9 + 2] = M0.z;
-    ray_transforms[idx * 9 + 3] = M1.x;
-    ray_transforms[idx * 9 + 4] = M1.y;
-    ray_transforms[idx * 9 + 5] = M1.z;
-    ray_transforms[idx * 9 + 6] = M2.x;
-    ray_transforms[idx * 9 + 7] = M2.y;
-    ray_transforms[idx * 9 + 8] = M2.z;
+    // row major storing of the ray transform
+    ray_transforms[idx * 9] = M_u.x;
+    ray_transforms[idx * 9 + 1] = M_u.y;
+    ray_transforms[idx * 9 + 2] = M_u.z;
+    ray_transforms[idx * 9 + 3] = M_v.x;
+    ray_transforms[idx * 9 + 4] = M_v.y;
+    ray_transforms[idx * 9 + 5] = M_v.z;
+    ray_transforms[idx * 9 + 6] = M_w.x;
+    ray_transforms[idx * 9 + 7] = M_w.y;
+    ray_transforms[idx * 9 + 8] = M_w.z;
 
     // primitive normals
     normals[idx * 3] = normal.x;

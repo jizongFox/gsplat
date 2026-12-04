@@ -89,14 +89,14 @@ __global__ void rasterize_to_indices_in_range_kernel(
     int32_t *id_batch = (int32_t *)s; // [block_size]
     vec3<T> *xy_opacity_batch =
         reinterpret_cast<vec3<float> *>(&id_batch[block_size]); // [block_size]
-    vec3<T> *u_Ms_batch =
+    vec3<T> *M_u_batch =
         reinterpret_cast<vec3<float> *>(&xy_opacity_batch[block_size]
         ); // [block_size]
-    vec3<T> *v_Ms_batch =
-        reinterpret_cast<vec3<float> *>(&u_Ms_batch[block_size]
+    vec3<T> *M_v_batch =
+        reinterpret_cast<vec3<float> *>(&M_u_batch[block_size]
         ); // [block_size]
-    vec3<T> *w_Ms_batch =
-        reinterpret_cast<vec3<float> *>(&v_Ms_batch[block_size]
+    vec3<T> *M_w_batch =
+        reinterpret_cast<vec3<float> *>(&M_v_batch[block_size]
         ); // [block_size]
 
     // Both count and write passes replay the visibility test from the
@@ -130,13 +130,13 @@ __global__ void rasterize_to_indices_in_range_kernel(
             const vec2<T> xy = means2d[g];
             const T opac = opacities[g];
             xy_opacity_batch[tr] = {xy.x, xy.y, opac};
-            u_Ms_batch[tr] = {
+            M_u_batch[tr] = {
                 ray_transforms[g * 9], ray_transforms[g * 9 + 1], ray_transforms[g * 9 + 2]
             };
-            v_Ms_batch[tr] = {
+            M_v_batch[tr] = {
                 ray_transforms[g * 9 + 3], ray_transforms[g * 9 + 4], ray_transforms[g * 9 + 5]
             };
-            w_Ms_batch[tr] = {
+            M_w_batch[tr] = {
                 ray_transforms[g * 9 + 6], ray_transforms[g * 9 + 7], ray_transforms[g * 9 + 8]
             };
         }
@@ -147,14 +147,14 @@ __global__ void rasterize_to_indices_in_range_kernel(
         // process gaussians in the current batch for this pixel
         uint32_t batch_size = min(block_size, isect_range_end - batch_start);
         for (uint32_t t = 0; (t < batch_size) && !done; ++t) {
-            const vec3<T> u_M = u_Ms_batch[t];
-            const vec3<T> v_M = v_Ms_batch[t];
-            const vec3<T> w_M = w_Ms_batch[t];
+            const vec3<T> M_u = M_u_batch[t];
+            const vec3<T> M_v = M_v_batch[t];
+            const vec3<T> M_w = M_w_batch[t];
             const vec3<T> xy_opac = xy_opacity_batch[t];
             const T opac = xy_opac.z;
 
-            const vec3<T> h_u = px * w_M - u_M;
-            const vec3<T> h_v = py * w_M - v_M;
+            const vec3<T> h_u = px * M_w - M_u;
+            const vec3<T> h_v = py * M_w - M_v;
 
             const vec3<T> ray_cross = glm::cross(h_u, h_v);
 

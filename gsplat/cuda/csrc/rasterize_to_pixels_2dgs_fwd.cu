@@ -25,8 +25,8 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
     const uint32_t n_isects,  // number of ray-primitive intersections.
     const bool packed,       // whether the input tensors are packed
     const vec2<S> *__restrict__ means2d,   // Projected Gaussian means. [C, N, 2] if packed is False, [nnz, 2] if packed is True.
-    const S *__restrict__ ray_transforms,  // transformation matrices that transforms xy-planes in pixel spaces into splat coordinates. [C, N, 3, 3] if packed is False, [nnz, 3, 3] if packed is True.
-                                           // This is KWH in the paper, stored row-major: it maps splat [u, v, 1] to homogeneous screen coordinates.
+    const S *__restrict__ ray_transforms,  // row-major ray transforms [K R s_u t_u | K R s_v t_v | K (R p_k + t)]. [C, N, 3, 3] if packed is False, [nnz, 3, 3] if packed is True.
+                                           // Each maps splat (u, v, 1) to pixel (x * z, y * z, z); rows are M_u, M_v, M_w.
     const S *__restrict__ colors,      // [C, N, COLOR_DIM] or [nnz, COLOR_DIM]  // Gaussian colors or ND features.
     const S *__restrict__ opacities,   // [C, N] or [nnz]                        // Gaussian opacities that support per-view values.
     const S *__restrict__ normals,     // [C, N, 3] or [nnz, 3]                  // The normals in camera space.
@@ -141,10 +141,10 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
     vec3<S> *xy_opacity_batch =
         reinterpret_cast<vec3<float> *>(&id_batch[block_size]); // [block_size]
 
-    // these are row vectors of the ray transformation matrices for the current batch of gaussians
-    vec3<S> *u_Ms_batch = reinterpret_cast<vec3<float> *>(&xy_opacity_batch[block_size]); // [block_size]
-    vec3<S> *v_Ms_batch = reinterpret_cast<vec3<float> *>(&u_Ms_batch[block_size]); // [block_size]
-    vec3<S> *w_Ms_batch = reinterpret_cast<vec3<float> *>(&v_Ms_batch[block_size]); // [block_size]
+    // rows M_u, M_v, M_w of the ray transforms for the current batch of gaussians
+    vec3<S> *M_u_batch = reinterpret_cast<vec3<float> *>(&xy_opacity_batch[block_size]); // [block_size]
+    vec3<S> *M_v_batch = reinterpret_cast<vec3<float> *>(&M_u_batch[block_size]); // [block_size]
+    vec3<S> *M_w_batch = reinterpret_cast<vec3<float> *>(&M_v_batch[block_size]); // [block_size]
 
     // current visibility left to render
     // transmittance is gonna be used in the backward pass which requires a high
@@ -204,13 +204,13 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
             const vec2<S> xy = means2d[g];
             const S opac = opacities[g];
             xy_opacity_batch[tr] = {xy.x, xy.y, opac};
-            u_Ms_batch[tr] = {
+            M_u_batch[tr] = {
                 ray_transforms[g * 9], ray_transforms[g * 9 + 1], ray_transforms[g * 9 + 2]
             };
-            v_Ms_batch[tr] = {
+            M_v_batch[tr] = {
                 ray_transforms[g * 9 + 3], ray_transforms[g * 9 + 4], ray_transforms[g * 9 + 5]
             };
-            w_Ms_batch[tr] = {
+            M_w_batch[tr] = {
                 ray_transforms[g * 9 + 6], ray_transforms[g * 9 + 7], ray_transforms[g * 9 + 8]
             };
         }
@@ -231,16 +231,16 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
          * For each gaussian G_i and pixel q_xy:
          * 
          * 1. Compute homogeneous plane parameters:
-         *    h_u = p_x * M_w - M_u
-         *    h_v = p_y * M_w - M_v
-         *    where M_u, M_v, M_w are rows of the KWH transform
+         *    h_u = px * M_w - M_u
+         *    h_v = py * M_w - M_v
+         *    where M_u, M_v, M_w are rows of the ray transform
          *
          * Note: this works because:
          *    for any vector q_uv [u, v, 1], applying co-vector h_u will yield the following expression: 
-         *    h_u * [u, v, 1]^T = P_x * (M_w * q_uv) - M_u * q_uv
-         *                      = P_x * q_ray.z - q_ray.x
-         *    P_x is the pixel x-coordinate. The homogeneous q_ray.x includes depth.
-         *    Thus: h_u  defines a set of q_uv where q_uv's projected x coordinate in ray space is P_x
+         *    h_u * [u, v, 1]^T = px * (M_w * q_uv) - M_u * q_uv
+         *                      = px * q_ray.z - q_ray.x
+         *    px is the pixel x-coordinate. The homogeneous q_ray.x includes depth.
+         *    Thus: h_u  defines a set of q_uv where q_uv's projected x coordinate in ray space is px
          *    which aligns with the homogeneous plane definition in original 2DGS paper (similar for h_v)
          *
          * 2. Compute intersection:
@@ -271,8 +271,8 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
             // the ray-splat intersection and the screen-space low-pass
             S alpha;
             if (!surfel_alpha<S>(
-                    xy_opacity_batch[t], u_Ms_batch[t], v_Ms_batch[t],
-                    w_Ms_batch[t], px, py, alpha
+                    xy_opacity_batch[t], M_u_batch[t], M_v_batch[t],
+                    M_w_batch[t], px, py, alpha
                 )) {
                 continue;
             }
@@ -514,7 +514,7 @@ std::tuple<
 rasterize_to_pixels_fwd_2dgs_tensor(
     // Gaussian parameters
     const torch::Tensor &means2d,   // [C, N, 2] or [nnz, 2]
-    const torch::Tensor &ray_transforms,    // [C, N, 3] or [nnz, 3]
+    const torch::Tensor &ray_transforms,    // [C, N, 3, 3] or [nnz, 3, 3]
     const torch::Tensor &colors,    // [C, N, channels] or [nnz, channels]
     const torch::Tensor &opacities, // [C, N]  or [nnz]
     const torch::Tensor &normals,   // [C, N, 3] or [nnz, 3]

@@ -21,8 +21,8 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     const bool packed,       // whether the input tensors are packed
     // fwd inputs
     const vec2<S> *__restrict__ means2d,   // Projected Gaussian means. [C, N, 2] if packed is False, [nnz, 2] if packed is True.
-    const S *__restrict__ ray_transforms,  // transformation matrices that transforms xy-planes in pixel spaces into splat coordinates. [C, N, 3, 3] if packed is False, [nnz, 3, 3] if packed is True.
-                                           // This is KWH in the paper, stored row-major: it maps splat [u, v, 1] to homogeneous screen coordinates.
+    const S *__restrict__ ray_transforms,  // row-major ray transforms [K R s_u t_u | K R s_v t_v | K (R p_k + t)]. [C, N, 3, 3] if packed is False, [nnz, 3, 3] if packed is True.
+                                           // Each maps splat (u, v, 1) to pixel (x * z, y * z, z); rows are M_u, M_v, M_w.
     const S *__restrict__ colors,      // [C, N, COLOR_DIM] or [nnz, COLOR_DIM]  // Gaussian colors or ND features.
     const S *__restrict__ normals,     // [C, N, 3] or [nnz, 3]                  // The normals in camera space.
     const S *__restrict__ opacities,   // [C, N] or [nnz]                        // Gaussian opacities that support per-view values.
@@ -125,7 +125,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     * ==============================
     * Memory Allocation
     * Memory is laid out as:
-    * | pix_x : pix_y : opac | u_M : v_M : w_M | rgb : normal |
+    * | pix_x : pix_y : opac | M_u : M_v : M_w | rgb : normal |
     * ==============================
     */
 
@@ -133,12 +133,12 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     int32_t *id_batch = (int32_t *)s; // [block_size]
 
     vec3<S> *xy_opacity_batch = reinterpret_cast<vec3<float> *>(&id_batch[block_size]); // [block_size]
-    vec3<S> *u_Ms_batch = reinterpret_cast<vec3<float> *>(&xy_opacity_batch[block_size]); // [block_size]
-    vec3<S> *v_Ms_batch = reinterpret_cast<vec3<float> *>(&u_Ms_batch[block_size]); // [block_size]
-    vec3<S> *w_Ms_batch = reinterpret_cast<vec3<float> *>(&v_Ms_batch[block_size]); // [block_size]
+    vec3<S> *M_u_batch = reinterpret_cast<vec3<float> *>(&xy_opacity_batch[block_size]); // [block_size]
+    vec3<S> *M_v_batch = reinterpret_cast<vec3<float> *>(&M_u_batch[block_size]); // [block_size]
+    vec3<S> *M_w_batch = reinterpret_cast<vec3<float> *>(&M_v_batch[block_size]); // [block_size]
 
     // extended memory block
-    S *rgbs_batch = (S *)&w_Ms_batch[block_size]; // [block_size * COLOR_DIM]
+    S *rgbs_batch = (S *)&M_w_batch[block_size]; // [block_size * COLOR_DIM]
     S *normals_batch = &rgbs_batch[block_size * COLOR_DIM]; // [block_size * 3]
 
     // this is the T AFTER the last gaussian in this pixel
@@ -243,13 +243,13 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
             const S opac = opacities[g];
             xy_opacity_batch[tr] = {xy.x, xy.y, opac};
 
-            u_Ms_batch[tr] = {
+            M_u_batch[tr] = {
                 ray_transforms[g * 9], ray_transforms[g * 9 + 1], ray_transforms[g * 9 + 2]
             };
-            v_Ms_batch[tr] = {
+            M_v_batch[tr] = {
                 ray_transforms[g * 9 + 3], ray_transforms[g * 9 + 4], ray_transforms[g * 9 + 5]
             };
-            w_Ms_batch[tr] = {
+            M_w_batch[tr] = {
                 ray_transforms[g * 9 + 6], ray_transforms[g * 9 + 7], ray_transforms[g * 9 + 8]
             };
             GSPLAT_PRAGMA_UNROLL
@@ -294,7 +294,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
             vec3<S> h_u;    // homogeneous plane parameter for us, per pixel
             vec3<S> h_v;    // homogeneous plane parameter for vs, per pixel
             vec3<S> ray_cross;    // ray cross product, the ray of plane intersection, per pixel
-            vec3<S> w_M;    // depth component of the ray transform matrix, per pixel
+            vec3<S> M_w;    // row M_w of the ray transform (gives depth z), per pixel
             
             /**
              * ==================================================
@@ -306,13 +306,13 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
 
                 opac = xy_opac.z;
 
-                const vec3<S> u_M = u_Ms_batch[t];
-                const vec3<S> v_M = v_Ms_batch[t];
+                const vec3<S> M_u = M_u_batch[t];
+                const vec3<S> M_v = M_v_batch[t];
                 
-                w_M = w_Ms_batch[t];
+                M_w = M_w_batch[t];
 
-                h_u = px * w_M - u_M;
-                h_v = py * w_M - v_M;
+                h_u = px * M_w - M_u;
+                h_v = py * M_w - M_v;
 
                 ray_cross = glm::cross(h_u, h_v);
 
@@ -359,9 +359,9 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
             S v_normal_local[3] = {0.f};
 
             // ray transform gradients
-            vec3<S> v_u_M_local = {0.f, 0.f, 0.f};
-            vec3<S> v_v_M_local = {0.f, 0.f, 0.f};
-            vec3<S> v_w_M_local = {0.f, 0.f, 0.f};
+            vec3<S> v_M_u_local = {0.f, 0.f, 0.f};
+            vec3<S> v_M_v_local = {0.f, 0.f, 0.f};
+            vec3<S> v_M_w_local = {0.f, 0.f, 0.f};
             
             // 2D mean gradients, used if 2d gaussian weight is applied
             vec2<S> v_xy_local = {0.f, 0.f};
@@ -478,13 +478,13 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
 
                         // derivative of G_i w.r.t. ray-primitive intersection uv coordinates
                         const vec2<S> v_s = {
-                            v_G * -vis * s.x + v_depth * w_M.x,
-                            v_G * -vis * s.y + v_depth * w_M.y
+                            v_G * -vis * s.x + v_depth * M_w.x,
+                            v_G * -vis * s.y + v_depth * M_w.y
                         };
 
                         // backward through the projective transform
                         // @see rasterize_to_pixels_2dgs_fwd.cu to understand what is going on here
-                        const vec3<S> v_z_w_M = {s.x, s.y, 1.0};
+                        const vec3<S> v_z_M_w = {s.x, s.y, 1.0};
                         const S v_sx_pz = v_s.x / ray_cross.z;
                         const S v_sy_pz = v_s.y / ray_cross.z;
                         const vec3<S> v_ray_cross = {
@@ -494,12 +494,12 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                         const vec3<S> v_h_v = glm::cross(v_ray_cross, h_u);
 
                         // derivative of ray-primitive intersection uv coordinates w.r.t. transformation (geometry) coefficients
-                        v_u_M_local = {-v_h_u.x, -v_h_u.y, -v_h_u.z};
-                        v_v_M_local = {-v_h_v.x, -v_h_v.y, -v_h_v.z};
-                        v_w_M_local = {
-                            px * v_h_u.x + py * v_h_v.x + v_depth * v_z_w_M.x,
-                            px * v_h_u.y + py * v_h_v.y + v_depth * v_z_w_M.y,
-                            px * v_h_u.z + py * v_h_v.z + v_depth * v_z_w_M.z
+                        v_M_u_local = {-v_h_u.x, -v_h_u.y, -v_h_u.z};
+                        v_M_v_local = {-v_h_v.x, -v_h_v.y, -v_h_v.z};
+                        v_M_w_local = {
+                            px * v_h_u.x + py * v_h_v.x + v_depth * v_z_M_w.x,
+                            px * v_h_u.y + py * v_h_v.y + v_depth * v_z_M_w.y,
+                            px * v_h_u.z + py * v_h_v.z + v_depth * v_z_M_w.z
                         };
 
                     // case 2: in the forward pass, the 2D gaussian projected gaussian weight is used
@@ -542,9 +542,9 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
             warpSum<COLOR_DIM, S>(v_rgb_local, warp);
             warpSum<3, S>(v_normal_local, warp);
             warpSum<decltype(warp), S>(v_xy_local, warp);
-            warpSum<decltype(warp), S>(v_u_M_local, warp);
-            warpSum<decltype(warp), S>(v_v_M_local, warp);
-            warpSum<decltype(warp), S>(v_w_M_local, warp);
+            warpSum<decltype(warp), S>(v_M_u_local, warp);
+            warpSum<decltype(warp), S>(v_M_v_local, warp);
+            warpSum<decltype(warp), S>(v_M_w_local, warp);
             if (v_means2d_abs != nullptr) {
                 warpSum<decltype(warp), S>(v_xy_abs_local, warp);
             }
@@ -570,15 +570,15 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                 }
 
                 S *v_ray_transforms_ptr = (S *)(v_ray_transforms) + 9 * g;
-                gpuAtomicAdd(v_ray_transforms_ptr, v_u_M_local.x);
-                gpuAtomicAdd(v_ray_transforms_ptr + 1, v_u_M_local.y);
-                gpuAtomicAdd(v_ray_transforms_ptr + 2, v_u_M_local.z);
-                gpuAtomicAdd(v_ray_transforms_ptr + 3, v_v_M_local.x);
-                gpuAtomicAdd(v_ray_transforms_ptr + 4, v_v_M_local.y);
-                gpuAtomicAdd(v_ray_transforms_ptr + 5, v_v_M_local.z);
-                gpuAtomicAdd(v_ray_transforms_ptr + 6, v_w_M_local.x);
-                gpuAtomicAdd(v_ray_transforms_ptr + 7, v_w_M_local.y);
-                gpuAtomicAdd(v_ray_transforms_ptr + 8, v_w_M_local.z);
+                gpuAtomicAdd(v_ray_transforms_ptr, v_M_u_local.x);
+                gpuAtomicAdd(v_ray_transforms_ptr + 1, v_M_u_local.y);
+                gpuAtomicAdd(v_ray_transforms_ptr + 2, v_M_u_local.z);
+                gpuAtomicAdd(v_ray_transforms_ptr + 3, v_M_v_local.x);
+                gpuAtomicAdd(v_ray_transforms_ptr + 4, v_M_v_local.y);
+                gpuAtomicAdd(v_ray_transforms_ptr + 5, v_M_v_local.z);
+                gpuAtomicAdd(v_ray_transforms_ptr + 6, v_M_w_local.x);
+                gpuAtomicAdd(v_ray_transforms_ptr + 7, v_M_w_local.y);
+                gpuAtomicAdd(v_ray_transforms_ptr + 8, v_M_w_local.z);
 
                 S *v_xy_ptr = (S *)(v_means2d) + 2 * g;
                 gpuAtomicAdd(v_xy_ptr, v_xy_local.x);
@@ -747,7 +747,7 @@ call_kernel_with_dim(
     }
 
     // The densification gradient is the image-space gradient of the surfel
-    // centre: the gradient of the translation column of KWH (x, y of K mean_c)
+    // centre: the gradient of the third column K (R p_k + t) of the ray transform (x, y of K mean_c)
     // times the camera depth mean_c.z. Read it only after every tile has
     // accumulated v_ray_transforms. A zero translation gradient stays zero even
     // where the depth is not finite: projection leaves culled rows unwritten.
