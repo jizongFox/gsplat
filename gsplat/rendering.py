@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from torch import Tensor
 from typing_extensions import Literal
 
+from . import rade
 from .cuda._wrapper import (
     fully_fused_projection,
     fully_fused_projection_2dgs,
@@ -57,6 +58,7 @@ def rasterization(
     covars: Optional[Tensor] = None,
     rasterize_forward: Literal["pixel", "subtile"] = "pixel",
     rasterize_backward: Literal["block", "warp_private"] = "block",
+    depth_model: Literal["center", "rade"] = "center",
 ) -> Tuple[Tensor, Tensor, Dict]:
     """Rasterize a set of 3D Gaussians (N) to a batch of image planes (C).
 
@@ -206,6 +208,13 @@ def rasterization(
             "subtile" (same outputs), see `rasterize_to_pixels(forward=...)`.
         rasterize_backward: Backward kernel of the rasterizer, "block" (default)
             or "warp_private", see `rasterize_to_pixels(backward=...)`.
+        depth_model: Depth of a Gaussian at a pixel. "center" (default) is the
+            z of its centre. "rade" is its RaDe-GS depth plane (arXiv
+            2406.01467v2, see `gsplat.rade`): the depth varies over the
+            footprint, and `meta["render_median"]` holds the median depth
+            [C, height, width, 1]. "rade" needs a depth `render_mode`, the
+            pinhole camera, `quats` and `scales` (no `covars`) and no
+            distributed mode.
 
     Returns:
         A tuple:
@@ -265,6 +274,21 @@ def rasterization(
     assert viewmats.shape == (C, 4, 4), viewmats.shape
     assert Ks.shape == (C, 3, 3), Ks.shape
     assert render_mode in ["RGB", "D", "ED", "RGB+D", "RGB+ED"], render_mode
+    if depth_model not in ("center", "rade"):
+        raise ValueError(f"Unknown depth_model: {depth_model!r}")
+    if depth_model == "rade" and (
+        render_mode == "RGB"
+        or camera_model != "pinhole"
+        or covars is not None
+        or distributed
+        or sparse_grad
+    ):
+        # the planes are PyTorch ops on means, quats and scales, whose
+        # gradients are dense
+        raise ValueError(
+            'depth_model="rade" needs a depth render_mode, the pinhole camera, '
+            "quats and scales, and no distributed mode or sparse_grad"
+        )
 
     def reshape_view(C: int, world_view: torch.Tensor, N_world: list) -> torch.Tensor:
         view_list = list(
@@ -503,16 +527,32 @@ def rasterization(
             colors = reshape_view(C, colors, N_world)
 
     # Rasterize to pixels
+    if depth_model == "rade":
+        # per-Gaussian depth planes (a, q_x, q_y) in place of the centre z
+        if packed:  # visible camera-Gaussian pairs only, [nnz, 3]
+            planes = rade.gaussian_depth_planes(
+                means[gaussian_ids],
+                quats[gaussian_ids],
+                scales[gaussian_ids],
+                viewmats[camera_ids],
+            )
+        else:  # [C, N, 3]
+            planes = rade.gaussian_depth_planes(means, quats, scales, viewmats[:, None])
+        depth_colors = planes
+    else:
+        depth_colors = depths[..., None]
+    n_depth = depth_colors.shape[-1]
     if render_mode in ["RGB+D", "RGB+ED"]:
-        colors = torch.cat((colors, depths[..., None]), dim=-1)
+        colors = torch.cat((colors, depth_colors), dim=-1)
         if backgrounds is not None:
             backgrounds = torch.cat(
-                [backgrounds, torch.zeros(C, 1, device=backgrounds.device)], dim=-1
+                [backgrounds, torch.zeros(C, n_depth, device=backgrounds.device)],
+                dim=-1,
             )
     elif render_mode in ["D", "ED"]:
-        colors = depths[..., None]
+        colors = depth_colors
         if backgrounds is not None:
-            backgrounds = torch.zeros(C, 1, device=backgrounds.device)
+            backgrounds = torch.zeros(C, n_depth, device=backgrounds.device)
     else:  # RGB
         pass
 
@@ -567,7 +607,7 @@ def rasterization(
                 if backgrounds is not None
                 else None
             )
-            render_colors_, render_alphas_ = rasterize_to_pixels(
+            outputs = rasterize_to_pixels(
                 means2d,
                 conics,
                 colors_chunk,
@@ -582,13 +622,16 @@ def rasterization(
                 absgrad=absgrad,
                 forward=rasterize_forward,
                 backward=rasterize_backward,
+                return_median_ids=depth_model == "rade" and i == 0,
             )
-            render_colors.append(render_colors_)
-            render_alphas.append(render_alphas_)
+            if depth_model == "rade" and i == 0:
+                median_ids = outputs[2]
+            render_colors.append(outputs[0])
+            render_alphas.append(outputs[1])
         render_colors = torch.cat(render_colors, dim=-1)
         render_alphas = render_alphas[0]  # discard the rest
     else:
-        render_colors, render_alphas = rasterize_to_pixels(
+        outputs = rasterize_to_pixels(
             means2d,
             conics,
             colors,
@@ -603,6 +646,18 @@ def rasterization(
             absgrad=absgrad,
             forward=rasterize_forward,
             backward=rasterize_backward,
+            return_median_ids=depth_model == "rade",
+        )
+        render_colors, render_alphas = outputs[:2]
+        if depth_model == "rade":
+            median_ids = outputs[2]
+    if depth_model == "rade":
+        render_colors = torch.cat(
+            [render_colors[..., :-3], rade.plane_depth(render_colors[..., -3:], Ks)],
+            dim=-1,
+        )
+        meta["render_median"] = rade.median_plane_depth(
+            planes, flatten_ids, median_ids, render_alphas, Ks
         )
     if render_mode in ["ED", "RGB+ED"]:
         # normalize the accumulated depth to get the expected depth
@@ -1067,6 +1122,7 @@ def rasterization_2dgs(
     depth_mode: Literal["expected", "median"] = "expected",
     normals_coordinate: Literal["world", "camera"] = "world",
     rasterize_forward: Literal["pixel", "subtile"] = "pixel",
+    depth_model: Literal["center", "rade"] = "center",
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Dict]:
     """Rasterize a set of 2D Gaussians (N) to a batch of image planes (C).
 
@@ -1129,6 +1185,11 @@ def rasterization_2dgs(
         rasterize_forward: Forward kernel of the rasterizer, "pixel" (default) or
             "subtile" (same outputs), see `rasterize_to_pixels_2dgs(forward=...)`.
             "subtile" needs tile_size 16.
+        depth_model: Depth of a surfel at a pixel, for the rendered depth and
+            `render_median`. "center" (default) is the z of its centre. "rade"
+            is its plane, linearised at the centre as the RaDe-GS depth planes
+            (see `gsplat.rade`); it needs a depth `render_mode`. The distortion
+            still uses the centre z.
 
     Returns:
         A tuple:
@@ -1200,6 +1261,11 @@ def rasterization_2dgs(
             "RGB+D",
             "RGB+ED",
         ], f"distloss requires depth rendering, render_mode should be D, ED, RGB+D, RGB+ED, but got {render_mode}"
+    if depth_model not in ("center", "rade"):
+        raise ValueError(f"Unknown depth_model: {depth_model!r}")
+    if depth_model == "rade" and (render_mode == "RGB" or sparse_grad):
+        # the planes are PyTorch ops on means, whose gradients are dense
+        raise ValueError('depth_model="rade" needs a depth render_mode, no sparse_grad')
 
     if sh_degree is None:
         # treat colors as post-activation values
@@ -1297,26 +1363,50 @@ def rasterization_2dgs(
         colors = colors + 0.5
 
     # Rasterize to pixels
+    n_colors = colors.shape[-1] if render_mode in ["RGB+D", "RGB+ED"] else 0
+    if depth_model == "rade":
+        # per-surfel depth planes (a, q_x, q_y) before the centre z. The kernel
+        # reads the last channel as the depth of the distortion and of its own
+        # median, so zeros pad the channels to a supported count before it.
+        if packed:  # visible camera-surfel pairs only, [nnz, 3]
+            means_cam = rade.camera_means(means[gaussian_ids], viewmats[camera_ids])
+            plane_normals = normals
+        else:  # [C, N, 3]
+            means_cam = rade.camera_means(means, viewmats[:, None])
+            # culled surfels (radii 0) keep uninitialised normals; their planes
+            # are never read but must stay finite, or backward turns their zero
+            # gradients into NaN
+            plane_normals = torch.where((radii > 0)[..., None], normals, 0.0)
+        planes = rade.depth_planes(means_cam, plane_normals)
+        n_total = n_colors + 4
+        n_pad = (1 << (n_total - 1).bit_length()) - n_total
+        depth_colors = torch.cat(
+            [planes, planes.new_zeros(*planes.shape[:-1], n_pad), depths[..., None]],
+            dim=-1,
+        )
+    else:
+        depth_colors = depths[..., None]
+    n_depth = depth_colors.shape[-1]
     if render_mode in ["RGB+D", "RGB+ED"]:
-        colors = torch.cat((colors, depths[..., None]), dim=-1)
+        colors = torch.cat((colors, depth_colors), dim=-1)
         backgrounds = torch.cat(
-            (backgrounds, torch.zeros((C, 1), device="cuda", dtype=torch.float)), dim=-1
+            (
+                backgrounds,
+                torch.zeros((C, n_depth), device="cuda", dtype=torch.float),
+            ),
+            dim=-1,
         ).contiguous()
     elif render_mode in ["D", "ED"]:
-        colors = depths[..., None]
-        backgrounds = torch.zeros((C, 1), device="cuda", dtype=torch.float).contiguous()
+        colors = depth_colors
+        backgrounds = torch.zeros(
+            (C, n_depth), device="cuda", dtype=torch.float
+        ).contiguous()
     else:  # RGB
         pass
     if backgrounds is not None:
         assert backgrounds.shape == (C, colors.shape[-1]), backgrounds.shape
 
-    (
-        render_colors,
-        render_alphas,
-        render_normals,
-        render_distort,
-        render_median,
-    ) = rasterize_to_pixels_2dgs(
+    outputs = rasterize_to_pixels_2dgs(
         means2d,
         ray_transforms,
         colors,
@@ -1333,7 +1423,22 @@ def rasterization_2dgs(
         absgrad=absgrad,
         distloss=distloss,
         forward=rasterize_forward,
+        return_median_ids=depth_model == "rade",
     )
+    render_colors, render_alphas, render_normals, render_distort, render_median = (
+        outputs[:5]
+    )
+    if depth_model == "rade":
+        render_colors = torch.cat(
+            [
+                render_colors[..., :n_colors],
+                rade.plane_depth(render_colors[..., n_colors : n_colors + 3], Ks),
+            ],
+            dim=-1,
+        )
+        render_median = rade.median_plane_depth(
+            planes, flatten_ids, outputs[5], render_alphas, Ks
+        )
     render_normals_from_depth = None
     if render_mode in ["ED", "RGB+ED"]:
         # normalize the accumulated depth to get the expected depth

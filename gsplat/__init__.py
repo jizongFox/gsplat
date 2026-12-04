@@ -18,6 +18,7 @@ from .cuda._wrapper import (
     rasterize_to_pixels_2dgs,
     rasterize_to_indices_in_range_2dgs,
 )
+from .rade import rade_normals
 from .rendering import (
     rasterization,
     rasterization_2dgs,
@@ -51,5 +52,6 @@ all = [
     "rasterize_to_indices_in_range_2dgs",
     "accumulate_2dgs",
     "rasterization_2dgs_inria_wrapper",
+    "rade_normals",
     "__version__",
 ]
