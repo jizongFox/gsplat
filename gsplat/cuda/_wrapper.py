@@ -1,9 +1,9 @@
 import os
 import warnings
-from typing import Callable, Optional, Tuple, Any
+from typing import Callable, Optional, Tuple, Any, Union, overload
 
 import torch
-from jaxtyping import Float
+from jaxtyping import Float, Int
 from torch import Tensor
 from typing_extensions import Literal
 
@@ -1808,12 +1808,68 @@ def _grad_K_2dgs_from_env(
     )
 
 
+_Projection2DGSUnpacked = Tuple[
+    Int[Tensor, "C N"],  # radii (int32)
+    Float[Tensor, "C N 2"],  # means2d
+    Float[Tensor, "C N"],  # depths
+    Float[Tensor, "C N 3 3"],  # ray_transforms
+    Float[Tensor, "C N 3"],  # normals
+]
+_Projection2DGSPacked = Tuple[
+    Int[Tensor, "nnz"],  # camera_ids (int64)
+    Int[Tensor, "nnz"],  # gaussian_ids (int64)
+    Int[Tensor, "nnz"],  # radii (int32)
+    Float[Tensor, "nnz 2"],  # means2d
+    Float[Tensor, "nnz"],  # depths
+    Float[Tensor, "nnz 3 3"],  # ray_transforms
+    Float[Tensor, "nnz 3"],  # normals
+]
+
+
+@overload
 def fully_fused_projection_2dgs(
-    means: Tensor,  # [N, 3]
-    quats: Tensor,  # [N, 4]
-    scales: Tensor,
-    viewmats: Tensor,
-    Ks: Tensor,
+    means: Float[Tensor, "N 3"],
+    quats: Float[Tensor, "N 4"],
+    scales: Float[Tensor, "N 3"],
+    viewmats: Float[Tensor, "C 4 4"],
+    Ks: Float[Tensor, "C 3 3"],
+    width: int,
+    height: int,
+    eps2d: float = 0.3,
+    near_plane: float = 0.01,
+    far_plane: float = 1e10,
+    radius_clip: float = 0.0,
+    packed: Literal[False] = False,
+    sparse_grad: bool = False,
+) -> _Projection2DGSUnpacked: ...
+
+
+@overload
+def fully_fused_projection_2dgs(
+    means: Float[Tensor, "N 3"],
+    quats: Float[Tensor, "N 4"],
+    scales: Float[Tensor, "N 3"],
+    viewmats: Float[Tensor, "C 4 4"],
+    Ks: Float[Tensor, "C 3 3"],
+    width: int,
+    height: int,
+    eps2d: float = 0.3,
+    near_plane: float = 0.01,
+    far_plane: float = 1e10,
+    radius_clip: float = 0.0,
+    *,
+    packed: Literal[True],
+    sparse_grad: bool = False,
+) -> _Projection2DGSPacked: ...
+
+
+@overload
+def fully_fused_projection_2dgs(
+    means: Float[Tensor, "N 3"],
+    quats: Float[Tensor, "N 4"],
+    scales: Float[Tensor, "N 3"],
+    viewmats: Float[Tensor, "C 4 4"],
+    Ks: Float[Tensor, "C 3 3"],
     width: int,
     height: int,
     eps2d: float = 0.3,
@@ -1822,7 +1878,24 @@ def fully_fused_projection_2dgs(
     radius_clip: float = 0.0,
     packed: bool = False,
     sparse_grad: bool = False,
-) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+) -> Union[_Projection2DGSUnpacked, _Projection2DGSPacked]: ...
+
+
+def fully_fused_projection_2dgs(
+    means: Float[Tensor, "N 3"],
+    quats: Float[Tensor, "N 4"],
+    scales: Float[Tensor, "N 3"],
+    viewmats: Float[Tensor, "C 4 4"],
+    Ks: Float[Tensor, "C 3 3"],
+    width: int,
+    height: int,
+    eps2d: float = 0.3,
+    near_plane: float = 0.01,
+    far_plane: float = 1e10,
+    radius_clip: float = 0.0,
+    packed: bool = False,
+    sparse_grad: bool = False,
+) -> Union[_Projection2DGSUnpacked, _Projection2DGSPacked]:
     """Prepare Gaussians for rasterization
 
     This function prepares ray-splat intersection matrices, computes
@@ -1838,15 +1911,16 @@ def fully_fused_projection_2dgs(
     Args:
         means: Gaussian means. [N, 3]
         quats: Quaternions (No need to be normalized). [N, 4].
-        scales: The first two entries scale the splat's tangent axes. [N, 3]
+        scales: The first two entries scale the splat's tangent axes; the third
+          entry is ignored. [N, 3]
         viewmats: World-to-camera matrices. [C, 4, 4]
         Ks: Camera intrinsics. [C, 3, 3]
-        width: Image width.
-        height: Image height.
+        width: Image width in pixels.
+        height: Image height in pixels.
         eps2d: Reserved for projection API compatibility.
         near_plane: Near plane distance. Default: 0.01.
         far_plane: Far plane distance. Default: 1e10.
-        radius_clip: Cull splats with a projected radius at or below this value. Default: 0.0.
+        radius_clip: Cull splats with a projected radius (pixels) at or below this value. Default: 0.0.
         packed: If True, the output tensors will be packed into a flattened tensor. Default: False.
         sparse_grad (Experimental): This is only effective when `packed` is True. If True, during backward the gradients
           of {`means`, `quats`, `scales`} will be a sparse Tensor in COO layout. Default: False.
@@ -1862,7 +1936,7 @@ def fully_fused_projection_2dgs(
         - **means2d**. Center of each projected footprint. [nnz, 2]
         - **depths**. Camera Z of the splat centers. [nnz]
         - **ray_transforms**. Projection rows mapping (u, v, 1) to (px*z, py*z, z). [nnz, 3, 3]
-        - **normals**. The normals in camera spaces. [nnz, 3]
+        - **normals**. Camera-space normals, flipped to face the camera. [nnz, 3]
 
         If `packed` is False:
 
@@ -1870,7 +1944,7 @@ def fully_fused_projection_2dgs(
         - **means2d**. Center of each projected footprint. [C, N, 2]
         - **depths**. Camera Z of the splat centers. [C, N]
         - **ray_transforms**. Projection rows mapping (u, v, 1) to (px*z, py*z, z). [C, N, 3, 3]
-        - **normals**. The normals in camera spaces. [C, N, 3]
+        - **normals**. Camera-space normals, flipped to face the camera. [C, N, 3]
 
     """
     C = viewmats.size(0)
