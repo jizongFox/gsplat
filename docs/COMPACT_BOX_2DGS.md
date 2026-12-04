@@ -28,7 +28,8 @@ This note describes Compact Box tile pruning for `rasterization_2dgs()`.
 
   `tau2_i = compact_box_mult * 2 * log(opacity_i * 255)`
 
-- If `tau2_i <= 0`, the Gaussian is skipped in CB mode.
+- Non-positive explicit thresholds disable contributions. At opacity exactly
+  `1/255`, the default opacity-derived threshold retains the centre pixel.
 
 ## Implementation modes
 
@@ -37,9 +38,17 @@ This note describes Compact Box tile pruning for `rasterization_2dgs()`.
 
 ## 2DGS-specific robustness
 
-- CB derives a 2D conic approximation from each Gaussian's `ray_transforms`.
-- If conic derivation is ill-conditioned, CB falls back to baseline coarse
-  radius-box traversal for that Gaussian (no aggressive hard skip).
+- The pixel kernel accepts the union of the projected local cutoff disk and
+  the screen-space low-pass disk (radius `sqrt(tau2 / 2)` about `means2d`).
+  CB projects the local disk at the requested threshold. It enlarges that
+  ellipse as needed to enclose the low-pass disk before tile traversal.
+- Projection computes the coarse scalar radius using the largest visible
+  cutoff for opacity in [0, 1]. The radius includes both footprints and is
+  returned in `meta["radii"]` in both packed and dense mode. The explicit
+  `radius_clip` gate still uses the original projected size.
+- A cutoff disk reaching the camera plane can have an unbounded image.
+  Projection covers the viewport in this case. CB retains the coarse box
+  whenever it cannot form a well-conditioned ellipse.
 
 ## Quick usage
 

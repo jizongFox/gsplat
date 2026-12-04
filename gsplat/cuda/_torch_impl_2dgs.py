@@ -93,12 +93,24 @@ def _fully_fused_projection_2dgs(
     # b = M[..., :2] * M[..., 2:3]
     means2d = (M[..., :2] * M[..., 2:3] * f).sum(dim=-2)  # [C, N, 2]
 
-    extents = torch.sqrt(
-        means2d**2 - (M[..., :2] * M[..., :2] * f).sum(dim=-2)
-    )  # [C, N, 2]
-
-    depths = means_c[..., 2]  # [C, N]
-    radius = torch.ceil(3.0 * torch.max(extents, dim=-1).values)  # (C, N)
+    # Bound the projected opacity cutoff disk and the screen-space low-pass
+    # disk about means2d (the unit-contour centre used by the rasterizer).
+    tau2 = 11.083  # 2 * log(255), rounded up
+    rows = T_sl.double()
+    z = rows[..., 2:3, 2]
+    origin = rows[..., :2, 2] / z
+    g = rows[..., 2, :2] / z
+    J = (rows[..., :2, :2] - origin[..., :, None] * rows[..., 2:3, :2]) / z[..., None]
+    h = 1 - tau2 * g.square().sum(dim=-1, keepdim=True)
+    k = tau2 / h.clamp_min(1e-8)
+    shift = -k * (J @ g[..., None]).squeeze(-1)
+    extent = (k * J.square().sum(dim=-1) + shift.square()).sqrt()
+    radius = ((origin + shift - means2d).abs() + extent).amax(dim=-1)
+    radius = radius.clamp_min((tau2 / 2) ** 0.5)
+    image_size = means2d.new_tensor([width, height])
+    viewport = torch.maximum(means2d.abs(), (image_size - means2d).abs()).amax(dim=-1) + 1
+    radius = torch.where(h.squeeze(-1) > 1e-8, radius, viewport).ceil().clamp_max(2**31 - 1)
+    depths = means_c[..., 2]
 
     valid = valid.squeeze(-1) & (depths > near_plane) & (depths < far_plane)
     radius[~valid] = 0.0
@@ -109,7 +121,7 @@ def _fully_fused_projection_2dgs(
         & (means2d[..., 1] + radius > 0)
         & (means2d[..., 1] - radius < height)
     )
-    radius[~inside] = 0.0
+    radius[~inside & (radius != 2**31 - 1)] = 0.0
     radii = radius.int()
     return radii, means2d, depths, M, normals, T_cl2
 

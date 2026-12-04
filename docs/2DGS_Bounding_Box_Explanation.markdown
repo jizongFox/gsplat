@@ -1,5 +1,7 @@
 # Bounding Box Computation in 2D Gaussian Splatting Code
 
+> This derivation describes the unit contour and the historical 3× radius used for size clipping. The tile radius now bounds the projected opacity cutoff and the screen-space low-pass footprint. See [2DGS tile coverage](COMPACT_BOX_2DGS.md).
+
 The bounding box computation in the `_fully_fused_projection_2dgs` function derives an axis-aligned bounding box (AABB) for each projected 2D Gaussian splat in screen space. This process calculates the projected center (`means2d`) and half-extents (`extents`) of the ellipse resulting from the perspective projection of the local unit circle, representing the Gaussian disk in tangent space. The approach leverages projective geometry to compute these values efficiently without explicit matrix inversion, ensuring numerical stability and computational efficiency. The final radius is computed as the ceiling of three times the maximum half-extent, providing a conservative bound suitable for tile-based rasterization and culling, accounting for the Gaussian falloff (approximately 3σ coverage for `exp(-(u² + v²)/2)`).
 
 ## Mathematical Foundation

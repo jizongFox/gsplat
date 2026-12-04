@@ -1102,8 +1102,8 @@ def rasterization_2dgs(
             might not be as fast. Default is False.
         tile_size: The size of the tiles for rasterization. Default is 16.
             (Note: other values are not tested)
-        compact_box: Enable Compact Box tile pruning based on a 2DGS conic
-            approximation derived from ray transforms. Default is False.
+        compact_box: Enable Compact Box tile pruning with an ellipse enclosing
+            the projected cutoff disk and screen-space low-pass filter. Default is False.
         compact_box_mult: User-facing compactness multiplier used only when
             `compact_box_tau2` is None. In that case, each Gaussian uses
             `tau2 = compact_box_mult * 2 * log(opacity * 255)`.

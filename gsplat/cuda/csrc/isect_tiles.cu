@@ -1,5 +1,6 @@
 #include "bindings.h"
 #include "types.cuh"
+#include "surfel_footprint.cuh"
 #include <cooperative_groups.h>
 #include <cub/cub.cuh>
 #include <cuda_runtime.h>
@@ -118,76 +119,43 @@ __device__ inline bool tile_intersects_cb(
 template <typename InT, typename OutT>
 __device__ inline bool cb_derive_q_from_ray_transform(
     const InT *__restrict__ ray_transform,
+    const double tau2,
     OutT &mean_x,
     OutT &mean_y,
     OutT &q00,
     OutT &q01,
     OutT &q11
 ) {
-    // Build the dual conic S from ray transform rows (u, v, w) using
-    // S = M * diag(1, 1, -1) * M^T, where M stores rows of KWH.
-    const OutT u0 = static_cast<OutT>(ray_transform[0]);
-    const OutT u1 = static_cast<OutT>(ray_transform[1]);
-    const OutT u2 = static_cast<OutT>(ray_transform[2]);
-    const OutT v0 = static_cast<OutT>(ray_transform[3]);
-    const OutT v1 = static_cast<OutT>(ray_transform[4]);
-    const OutT v2 = static_cast<OutT>(ray_transform[5]);
-    const OutT w0 = static_cast<OutT>(ray_transform[6]);
-    const OutT w1 = static_cast<OutT>(ray_transform[7]);
-    const OutT w2 = static_cast<OutT>(ray_transform[8]);
-
-    const OutT s00 = u0 * u0 + u1 * u1 - u2 * u2;
-    const OutT s01 = u0 * v0 + u1 * v1 - u2 * v2;
-    const OutT s02 = u0 * w0 + u1 * w1 - u2 * w2;
-    const OutT s11 = v0 * v0 + v1 * v1 - v2 * v2;
-    const OutT s12 = v0 * w0 + v1 * w1 - v2 * w2;
-    const OutT s22 = w0 * w0 + w1 * w1 - w2 * w2;
-
-    constexpr OutT eps = static_cast<OutT>(1e-12);
-    if (fabs(s22) <= eps) {
+    SurfelEllipse e;
+    if (!project_surfel_disk(ray_transform, ray_transform + 3, ray_transform + 6, tau2, e)) {
         return false;
     }
 
-    // We only need C up to scale. Use adjugate(S) as primal conic matrix C.
-    // C = [[c00, c01, c02], [c01, c11, c12], [c02, c12, c22]].
-    const OutT c00 = s11 * s22 - s12 * s12;
-    const OutT c01 = s02 * s12 - s01 * s22;
-    const OutT c02 = s01 * s12 - s02 * s11;
-    const OutT c11 = s00 * s22 - s02 * s02;
-    const OutT c12 = s01 * s02 - s00 * s12;
-    const OutT c22 = s00 * s11 - s01 * s01;
-
-    // A = [[c00, c01], [c01, c11]], b = [c02, c12], c = c22.
-    // Center mu = -A^{-1} b, normalized precision Q = A / k,
-    // k = b^T A^{-1} b - c, so that (x-mu)^T Q (x-mu) <= 1.
-    const OutT detA = c00 * c11 - c01 * c01;
-    if (fabs(detA) <= eps) {
+    // The pixel kernel takes min(local distance^2, 2 * screen distance^2).
+    // Enclose both supports with one ellipse so rect_min and sweep can reuse
+    // their traversal and each Gaussian is emitted at most once per tile.
+    // Adding d*I grows both axes. Once the minor semiaxis reaches the centre
+    // separation plus the filter radius, the entire low-pass disk fits.
+    const double det = e.xx * e.yy - e.xy * e.xy;
+    if (!(det > 0.0)) return false;
+    const double major2 = 0.5 * (e.xx + e.yy + hypot(e.xx - e.yy, 2.0 * e.xy));
+    const double filter_extent = hypot(e.x - mean_x, e.y - mean_y) + sqrt(tau2 / FILTER_INV_SQUARE);
+    const double grow = fmax(0.0, filter_extent * filter_extent - det / major2);
+    e.xx += grow;
+    e.yy += grow;
+    const double grown_det = e.xx * e.yy - e.xy * e.xy;
+    // The traversal computes det(Q) and the centre in OpT. Retain the
+    // coarse box if float cancellation or large coordinates are problematic.
+    if (!(grown_det > 1e-4 * e.xx * e.yy) ||
+        fabs(e.x) + sqrt(e.xx) > 1e7 || fabs(e.y) + sqrt(e.yy) > 1e7) {
         return false;
     }
-
-    const OutT invA00 = c11 / detA;
-    const OutT invA01 = -c01 / detA;
-    const OutT invA11 = c00 / detA;
-
-    const OutT Ainv_b0 = invA00 * c02 + invA01 * c12;
-    const OutT Ainv_b1 = invA01 * c02 + invA11 * c12;
-
-    mean_x = -Ainv_b0;
-    mean_y = -Ainv_b1;
-
-    const OutT k = c02 * Ainv_b0 + c12 * Ainv_b1 - c22;
-    if (fabs(k) <= eps) {
-        return false;
-    }
-
-    q00 = c00 / k;
-    q01 = c01 / k;
-    q11 = c11 / k;
-
-    const OutT detQ = q00 * q11 - q01 * q01;
-    return (q00 > static_cast<OutT>(0.0)) &&
-           (q11 > static_cast<OutT>(0.0)) &&
-           (detQ > eps);
+    mean_x = static_cast<OutT>(e.x);
+    mean_y = static_cast<OutT>(e.y);
+    q00 = static_cast<OutT>(e.yy / grown_det);
+    q01 = static_cast<OutT>(-e.xy / grown_det);
+    q11 = static_cast<OutT>(e.xx / grown_det);
+    return q00 > 1e-12 && q11 > 1e-12 && q00 * q11 > q01 * q01;
 }
 
 template <typename T>
@@ -556,11 +524,20 @@ __global__ void isect_tiles(
     // tile_min is inclusive, tile_max is exclusive.
     // CB (if enabled) only prunes inside this coarse box.
     uint2 tile_min, tile_max;
-    tile_min.x = min(max(0, (uint32_t)floor(tile_x - tile_radius)), tile_width);
-    tile_min.y =
-        min(max(0, (uint32_t)floor(tile_y - tile_radius)), tile_height);
-    tile_max.x = min(max(0, (uint32_t)ceil(tile_x + tile_radius)), tile_width);
-    tile_max.y = min(max(0, (uint32_t)ceil(tile_y + tile_radius)), tile_height);
+    // Clamp in floating point before converting negative or large coordinates.
+    auto tile_index = [](OpT value, uint32_t limit) {
+        return static_cast<uint32_t>(min(max(value, OpT(0)), static_cast<OpT>(limit)));
+    };
+    tile_min.x = tile_index(floor(tile_x - tile_radius), tile_width);
+    tile_min.y = tile_index(floor(tile_y - tile_radius), tile_height);
+    tile_max.x = tile_index(ceil(tile_x + tile_radius), tile_width);
+    tile_max.y = tile_index(ceil(tile_y + tile_radius), tile_height);
+
+    // An unbounded projection with a distant centre can exceed int32 radius.
+    if (radii[idx] == INT_MAX) {
+        tile_min = {0, 0};
+        tile_max = {tile_width, tile_height};
+    }
 
     OpT cb_mean_x = mean2d.x;
     OpT cb_mean_y = mean2d.y;
@@ -583,7 +560,12 @@ __global__ void isect_tiles(
         // If alpha at zero distance is below the quantization threshold,
         // this Gaussian contributes no visible pixels.
         if (cb_tau2 <= static_cast<OpT>(0.0)) {
-            cb_skip_all = true;
+            // An automatically derived zero at exactly 1/255 still accepts
+            // the centre pixel. Retain its coarse box (no invertible conic).
+            const bool at_surfel_cutoff = ray_transforms != nullptr && conics == nullptr &&
+                !compact_box_use_global_tau2 && compact_box_mult > 0.f &&
+                opacities[idx] == static_cast<OpT>(1.f / 255.f);
+            cb_skip_all = !at_surfel_cutoff;
         } else if (conics != nullptr) {
             // 3DGS path: use projected conic directly.
             q00 = conics[3 * idx];
@@ -603,12 +585,16 @@ __global__ void isect_tiles(
             // 2DGS path: derive a conic approximation from ray transforms.
             cb_can_prune = cb_derive_q_from_ray_transform(
                 ray_transforms + 9 * idx,
+                cb_tau2,
                 cb_mean_x,
                 cb_mean_y,
                 q00,
                 q01,
                 q11
             );
+            // Q already describes the requested level. Pad its unit level
+            // slightly for float operations in the tile traversal.
+            cb_tau2 = static_cast<OpT>(1.002);
             // If derivation fails, fall back to coarse radius-box traversal.
         }
     }
