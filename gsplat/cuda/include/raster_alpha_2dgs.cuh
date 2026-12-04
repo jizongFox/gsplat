@@ -30,6 +30,10 @@ inline __device__ bool surfel_alpha(
     // cross product is the intersection
     const vec3<S> h_u = px * w_M - u_M;
     const vec3<S> h_v = py * w_M - v_M;
+    // For q = (u, v, 1)^T, dot(h_u, q) = dot(h_v, q) = 0 forms a 2x2
+    // system in (u, v). Its determinant h_u.x * h_v.y - h_u.y * h_v.x
+    // is ray_cross.z, the homogeneous scale used to recover the hit.
+    // The camera-space hit depth is dot(w_M, q) at that solution.
     const vec3<S> ray_cross = glm::cross(h_u, h_v);
     if (ray_cross.z == 0.0) {
         return false;

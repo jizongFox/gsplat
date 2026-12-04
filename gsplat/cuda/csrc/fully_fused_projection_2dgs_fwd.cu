@@ -24,7 +24,7 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
     const T *__restrict__ means,    // [N, 3]:  Gaussian means. (i.e. source points)
     const T *__restrict__ quats,    // [N, 4]:  Quaternions (No need to be normalized): This is the rotation component (for 2D)
     const T *__restrict__ scales,   // [N, 3]:  Scales. [N, 3] scales for x, y, z
-    const T *__restrict__ viewmats, // [C, 4, 4]:  Camera-to-World coordinate mat
+    const T *__restrict__ viewmats, // [C, 4, 4] World-to-camera transformation
                                     // [R t]
                                     // [0 1]
     const T *__restrict__ Ks,       // [C, 3, 3]:  Projective transformation matrix
@@ -95,20 +95,19 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
      * Build ray transformation matrix from Primitive to Camera
      * in the original paper, q_ray [xz, yz, z, 1] = WH * q_uv : [u,v,1,1]
      * 
-     * Thus: RS_camera = R * H(P->W)
+     * RS_camera holds the scaled splat axes in camera coordinates.
 
      * Since H matrix (4x4) is defined as:
-     * [v_x v_y 0_vec3  t]
+     * [v_x v_y 0_vec3  mean_w]
      * [0   0   0       1]
      * 
-     * thus RS_Camera defined as R * [v_x v_y 0], which gives
-     * [R⋅v_x R⋅v_y 0]
-     * Thus the only non zero terms will be the first two columns of R
+     * The linear part of the point transform uses [R⋅v_x R⋅v_y 0].
+     * RS_camera also carries a third column for the normal.
      *
      * This gives the "affine rotation component" from uv to camera space as RS_camera
      *
      * the final addition component will be mean_c, which is the center of primitive in camera space, as
-     * q_cam = RS_camera * q_uv + mean_c
+     * q_cam = u * RS_camera[0] + v * RS_camera[1] + mean_c
      *
      * Like with homogeneous coordinates. if we encode incoming 2d points as [u,v,1], we can have:
      * q_cam = [RS_camera[0,1] | mean_c] * [u,v,1] 
@@ -146,10 +145,12 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
                 0.0  , Ks[4], Ks[5],
                 0.0  , 0.0  , 1.0);
 
-    // WH is defined as [R⋅v_x, R⋅v_y, mean_c]: q_uv = [u,v,-1] -> q_cam = [c1,c2,c3]
+    // WH = [R⋅v_x, R⋅v_y, mean_c] maps q = (u, v, 1)^T to camera space.
+    // (K * WH) * q = (px * z, py * z, z)^T, with camera-space depth z.
     // here is the issue, world_2_pix is actually K^T
     // M is thus (KWH)^T = (WH)^T * K^T = (WH)^T * world_2_pix
-    // thus M stores the "row majored" version of KWH, or column major version of (KWH)^T
+    // GLM stores M by columns. The ray_transforms tensor writes those
+    // columns as the rows of K * WH, in the order u_M, v_M, w_M.
     mat3<T> M = glm::transpose(WH) * world_2_pix;
     /**
      * ===============================================
@@ -162,12 +163,12 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
     const vec3<T> M1 = vec3<T>(M[1][0], M[1][1], M[1][2]);  // the second column of KWH^T, thus second row of KWH
     const vec3<T> M2 = vec3<T>(M[2][0], M[2][1], M[2][2]);  // the third column of KWH^T, thus third row of KWH
 
-    // we know that KWH brings [u,v,-1] to ray1, ray2, ray3] = [xz, yz, z]
-    // temp_point is [1,1,-1], which is a "corner" of the UV space.
+    // The AABB uses (1, 1, -1) as the diagonal of the local unit circle's
+    // dual conic. The point projection above uses (u, v, 1)^T.
     const vec3<T> temp_point = vec3<T>(1.0f, 1.0f, -1.0f);
 
     // ==============================================
-    // trivial implementation to find mean and 1 sigma radius
+    // Earlier point-sampling sketch for estimating the center and radius
     // ==============================================
     // const vec3<T> mean_ray = glm::transpose(M) * vec3<T>(0.0f, 0.0f, -1.0f);
     // const vec3<T> temp_point_ray = glm::transpose(M) * temp_point;

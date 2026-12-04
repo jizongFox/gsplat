@@ -238,14 +238,14 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
          * Note: this works because:
          *    for any vector q_uv [u, v, 1], applying co-vector h_u will yield the following expression: 
          *    h_u * [u, v, 1]^T = P_x * (M_w * q_uv) - M_u * q_uv
-         *                      = P_x * q_ray.z - q_ray.x * q_ray.z
-         *    - where P_x is the x-coordinate of the ray origin
+         *                      = P_x * q_ray.z - q_ray.x
+         *    P_x is the pixel x-coordinate. The homogeneous q_ray.x includes depth.
          *    Thus: h_u  defines a set of q_uv where q_uv's projected x coordinate in ray space is P_x
          *    which aligns with the homogeneous plane definition in original 2DGS paper (similar for h_v)
          *
          * 2. Compute intersection:
          *    zeta = h_u × h_v
-         *    This cross product is the only solution that satisfies both homogeneous plane equations (dot product == 0)
+         *    For independent constraints, the cross product gives the solution up to scale.
          * 
          * 3. Project to UV space:
          *    s_uv = [zeta_1/zeta_3, zeta_2/zeta_3]
@@ -260,7 +260,8 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
          * 
          * This method efficiently computes the point of intersection and 
          * evaluates the gaussian kernel in UV space.
-         * Note: in some cases, we use the minimum of ray-intersection kernels and 2D projected gaussian kernels
+         * The exponent uses the smaller of the local and low-pass squared distances.
+         * rasterization_2dgs supplies the splat center's Z in depth modes.
          */
         // process gaussians in the current batch for this pixel
         uint32_t batch_size = min(block_size, range_end - batch_start);
