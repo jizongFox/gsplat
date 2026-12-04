@@ -1094,9 +1094,7 @@ def rasterization_2dgs(
         radius_clip: Gaussians with 2D radius smaller or equal than this value will be
             skipped. This is extremely helpful for speeding up large scale scenes.
             Default is 0.0.
-        eps2d: An epsilon added to the egienvalues of projected 2D covariance matrices.
-            This will prevents the projected GS to be too small. For example eps2d=0.3
-            leads to minimal 3 pixel unit. Default is 0.3.
+        eps2d: Compatibility argument. The 2DGS projection uses a fixed extent floor.
         sh_degree: The SH degree to use, which can be smaller than the total
             number of bands. If set, the `colors` should be [(C,) N, K, 3] SH coefficients,
             else the `colors` should [(C,) N, D] post-activation color values. Default is None.
@@ -1117,19 +1115,17 @@ def rasterization_2dgs(
             span traversal for lower overhead. Default is "sweep".
         backgrounds: The background colors. [C, D]. Default is None.
         render_mode: The rendering mode. Supported modes are "RGB", "D", "ED", "RGB+D",
-            and "RGB+ED". "RGB" renders the colored image, "D" renders the accumulated depth, and
-            "ED" renders the expected depth. Default is "RGB".
-        sparse_grad (Experimental): If true, the gradients for {means, quats, scales} will be stored in
-            a COO sparse layout. This can be helpful for saving memory. Default is False.
+            and "RGB+ED". "D" accumulates weighted depths and "ED" divides that
+            accumulation by the rendered alpha. Default is "RGB".
+        sparse_grad (Experimental): With packed mode enabled, store gradients for
+            means, quats and scales in COO layout. Default is False.
         absgrad: If true, the absolute gradients of the projected 2D means
             will be computed during the backward pass, which could be accessed by
             `meta["means2d"].absgrad`. Default is False.
-        channel_chunk: The number of channels to render in one go. Default is 32.
-            If the required rendering channels are larger than this value, the rendering
-            will be done looply in chunks.
-        distloss: If true, use distortion regularization to get better geometry detail.
-        depth_mode: render depth mode. Choose from expected depth and median depth.
-        normals_coordinate: the coordinate system of the normals.
+        distloss: Require a depth render mode for the distortion loss.
+        depth_mode: Depth input for surface normals in "RGB+D" and "RGB+ED".
+            "expected" uses the rendered depth channel and "median" uses the median map.
+        normals_coordinate: Output frame of the blended and depth-derived normals.
         rasterize_forward: Forward kernel of the rasterizer, "pixel" (default) or
             "subtile" (same outputs), see `rasterize_to_pixels_2dgs(forward=...)`.
             "subtile" needs tile_size 16.
@@ -1144,12 +1140,13 @@ def rasterization_2dgs(
 
         **render_alphas**: The rendered alphas. [C, height, width, 1].
 
-        **render_normals**: The rendered normals. [C, height, width, 3].
+        **render_normals**: Blended splat normals. [C, height, width, 3].
 
-        **surf_normals**: surface normal from depth. [C, height, width, 3]
+        **surf_normals**: Depth-derived normals for "RGB+D" and "RGB+ED", otherwise
+        None. Shape [C, height, width, 3], squeezed to [height, width, 3] for C=1.
 
-        **render_distort**: The rendered distortions. [C, height, width, 1].
-        L1 version, different from L2 version in 2DGS paper.
+        **render_distort**: Weighted L1 depth distortion in depth modes.
+        [C, height, width, 1].
 
         **render_median**: The rendered median depth. [C, height, width, 1].
 
@@ -1176,8 +1173,8 @@ def rasterization_2dgs(
         >>> )
         >>> print (colors.shape, alphas.shape)
         torch.Size([1, 200, 300, 3]) torch.Size([1, 200, 300, 1])
-        >>> print (normals.shape, surf_normals.shape)
-        torch.Size([1, 200, 300, 3]) torch.Size([1, 200, 300, 3])
+        >>> print(normals.shape, surf_normals)
+        torch.Size([1, 200, 300, 3]) None
         >>> print (distort.shape, median_depth.shape)
         torch.Size([1, 200, 300, 1]) torch.Size([1, 200, 300, 1])
         >>> print (meta.keys())
@@ -1253,7 +1250,7 @@ def rasterization_2dgs(
     densify = torch.zeros_like(
         means2d, dtype=means.dtype, requires_grad=True, device="cuda"
     )
-    # Identify intersecting tiles
+    # Build per-tile candidate lists ordered by splat center depth.
     tile_width = math.ceil(width / float(tile_size))
     tile_height = math.ceil(height / float(tile_size))
     tiles_per_gauss, isect_ids, flatten_ids = isect_tiles(

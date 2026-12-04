@@ -75,6 +75,7 @@ __global__ void rasterize_to_indices_in_range_kernel(
             ? n_isects
             : tile_offsets[tile_id + 1];
     const uint32_t block_size = block.size();
+    // range_start and range_end index batches within each tile's list.
     uint32_t num_batches =
         (isect_range_end - isect_range_start + block_size - 1) / block_size;
 
@@ -98,10 +99,8 @@ __global__ void rasterize_to_indices_in_range_kernel(
         reinterpret_cast<vec3<float> *>(&v_Ms_batch[block_size]
         ); // [block_size]
 
-    // current visibility left to render
-    // transmittance is gonna be used in the backward pass which requires a high
-    // numerical precision so we (should) use double for it. However double make
-    // bwd 1.5x slower so we stick with float for now.
+    // Both count and write passes replay the visibility test from the
+    // transmittance supplied by the caller for this batch range.
     T trans, next_trans;
     if (inside) {
         trans = transmittances[pix_id];

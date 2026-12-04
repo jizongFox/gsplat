@@ -1838,37 +1838,38 @@ def fully_fused_projection_2dgs(
     Args:
         means: Gaussian means. [N, 3]
         quats: Quaternions (No need to be normalized). [N, 4].
-        scales: Scales. [N, 3].
-        viewmats: Camera-to-world matrices. [C, 4, 4]
+        scales: The first two entries scale the splat's tangent axes. [N, 3]
+        viewmats: World-to-camera matrices. [C, 4, 4]
         Ks: Camera intrinsics. [C, 3, 3]
         width: Image width.
         height: Image height.
+        eps2d: Reserved for projection API compatibility.
         near_plane: Near plane distance. Default: 0.01.
-        far_plane: Far plane distance. Default: 200.
-        radius_clip: Gaussians with projected radii smaller than this value will be ignored. Default: 0.0.
+        far_plane: Far plane distance. Default: 1e10.
+        radius_clip: Cull splats with a projected radius at or below this value. Default: 0.0.
         packed: If True, the output tensors will be packed into a flattened tensor. Default: False.
         sparse_grad (Experimental): This is only effective when `packed` is True. If True, during backward the gradients
-          of {`means`, `covars`, `quats`, `scales`} will be a sparse Tensor in COO layout. Default: False.
+          of {`means`, `quats`, `scales`} will be a sparse Tensor in COO layout. Default: False.
 
     Returns:
         A tuple:
 
         If `packed` is True:
 
-        - **camera_ids**. The row indices of the projected Gaussians. Int32 tensor of shape [nnz].
-        - **gaussian_ids**. The column indices of the projected Gaussians. Int32 tensor of shape [nnz].
+        - **camera_ids**. Camera index of each packed pair. Int64 [nnz].
+        - **gaussian_ids**. Gaussian index of each packed pair. Int64 [nnz].
         - **radii**. The maximum radius of the projected Gaussians in pixel unit. Int32 tensor of shape [nnz].
-        - **means**. Projected Gaussian means in 2D. [nnz, 2]
-        - **depths**. The z-depth of the projected Gaussians. [nnz]
-        - **ray_transforms**. transformation matrices that transforms xy-planes in pixel spaces into splat coordinates (WH)^T in equation (9) in paper [nnz, 3, 3]
+        - **means2d**. Center of each projected footprint. [nnz, 2]
+        - **depths**. Camera Z of the splat centers. [nnz]
+        - **ray_transforms**. Projection rows mapping (u, v, 1) to (px*z, py*z, z). [nnz, 3, 3]
         - **normals**. The normals in camera spaces. [nnz, 3]
 
         If `packed` is False:
 
         - **radii**. The maximum radius of the projected Gaussians in pixel unit. Int32 tensor of shape [C, N].
-        - **means**. Projected Gaussian means in 2D. [C, N, 2]
-        - **depths**. The z-depth of the projected Gaussians. [C, N]
-        - **ray_transforms**. transformation matrices that transforms xy-planes in pixel spaces into splat coordinates.
+        - **means2d**. Center of each projected footprint. [C, N, 2]
+        - **depths**. Camera Z of the splat centers. [C, N]
+        - **ray_transforms**. Projection rows mapping (u, v, 1) to (px*z, py*z, z). [C, N, 3, 3]
         - **normals**. The normals in camera spaces. [C, N, 3]
 
     """
@@ -2294,7 +2295,8 @@ def rasterize_to_pixels_2dgs(
         colors: Gaussian colors or ND features. [C, N, channels] if packed is False, [nnz, channels] if packed is True.
         opacities: Gaussian opacities that support per-view values. [C, N] if packed is False, [nnz] if packed is True.
         normals: The normals in camera space. [C, N, 3] if packed is False, [nnz, 3] if packed is True.
-        densify: Dummy variable to keep track of gradient for densification. Same shape as `means2d`: [C, N, 2] if packed is False, [nnz, 2] if packed is True.
+        densify: Gradient carrier with the same shape as `means2d`. The backward
+            pass sends the projected-center proxy gradient to this input.
         tile_size: Tile size.
         isect_offsets: Intersection offsets outputs from `isect_offset_encode()`. [C, tile_height, tile_width]
         flatten_ids: The global flatten indices in [C * N] or [nnz] from  `isect_tiles()`. [n_isects]
@@ -2423,10 +2425,10 @@ def rasterize_to_indices_in_range_2dgs(
 
     .. note::
 
-        This function supports iterative rasterization, in which each call of this function
-        will rasterize a batch of Gaussians from near to far, defined by `[range_start, range_end)`.
-        If a one-step full rasterization is desired, set `range_start` to 0 and `range_end` to a really
-        large number, e.g, 1e10.
+        Each tile's depth-sorted list is split into batches of `tile_size ** 2`
+        entries. The call visits batches `[range_start, range_end)` in each tile
+        using the supplied per-pixel transmittance. For a full pass, use 0 and
+        the maximum batch count across tiles.
 
     Args:
         range_start: The start batch of Gaussians to be rasterized (inclusive).

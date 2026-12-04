@@ -145,15 +145,15 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     S T_final = 1.0f - render_alphas[pix_id];
     S T = T_final;
 
-    // the contribution from gaussians behind the current one
-    // this is used to compute d(alpha)/d(c_i)
+    // Blended features of the farther surfels already visited in reverse.
+    // Their contribution also changes with the current surfel's alpha.
     S buffer[COLOR_DIM] = {0.f};
     S buffer_normals[3] = {0.f};
 
-    // index of last gaussian to contribute to this pixel
+    // Last contributing entry in flatten_ids, which bounds the replay.
     const int32_t bin_final = inside ? last_ids[pix_id] : 0;
 
-    // index of gaussian that contributes to median depth
+    // The forward-selected entry in flatten_ids receives the median gradient.
     const int32_t median_idx = inside ? median_ids[pix_id] : 0;
 
     /**
@@ -174,7 +174,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     const S v_render_a = v_render_alphas[pix_id];
     S v_render_n[3];
 
-    // FETCH NORMAL GRADIENT (NORMALIZATION FOR 2DGS)
+    // Fetch the gradient of the blended camera-space normal.
     GSPLAT_PRAGMA_UNROLL
     for (uint32_t k = 0; k < 3; ++k) {
         v_render_n[k] = v_render_normals[pix_id * 3 + k];
@@ -290,7 +290,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
             S gauss_weight;        // minimum of 3D and 2D gaussian weights, per pixel
 
             vec2<S> s;      // normalized point of intersection on the uv, per pixel
-            vec2<S> d;      // position on uv plane with respect to the primitive center, per pixel
+            vec2<S> d;      // screen-space offset from the pixel to means2d
             vec3<S> h_u;    // homogeneous plane parameter for us, per pixel
             vec3<S> h_v;    // homogeneous plane parameter for vs, per pixel
             vec3<S> ray_cross;    // ray cross product, the ray of plane intersection, per pixel
@@ -391,8 +391,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                  * d(img)/d(rgb) and d(img)/d(alpha)
                  */
 
-                // compute the current T for this gaussian
-                // since the output T = coprod (1 - alpha_i), we have T_(i-1) = T_i * 1/(1 - alpha_(i-1))
+                // Undo this surfel's attenuation to recover its prefix T.
                 // potential numerical stability issue if alpha -> 1
                 S ra = 1.0f / (1.0f - alpha);
                 T *= ra;
@@ -407,16 +406,15 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                     v_rgb_local[k] += fac * v_render_c[k];
                 }
 
-                // contribution from this pixel to alpha
-                // we have d(alpha)/d(c_i) = c_i * G_i * T + [grad contribution from following gaussians in T term]
-                // this can be proven by symbolic differentiation of a_i with respect to c_out
+                // d(rendered feature)/d(alpha_i) is the direct term T * c_i
+                // minus the attenuation of farther entries, buffer / (1 - alpha_i).
                 S v_alpha = 0.f;
                 for (uint32_t k = 0; k < COLOR_DIM; ++k) {
                     v_alpha += (rgbs_batch[t * COLOR_DIM + k] * T - buffer[k] * ra) * v_render_c[k];
                 }
 
                 /*
-                * d(normal_out) / d(rgb) and d(normal_out) / d(alpha)
+                * d(normal_out) / d(normal_i) and d(normal_out) / d(alpha)
                 */
 
                 // update v_normal for this gaussian

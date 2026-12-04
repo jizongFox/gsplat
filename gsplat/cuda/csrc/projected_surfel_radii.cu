@@ -18,10 +18,14 @@ __global__ void projected_surfel_radii_kernel(
     const float x = h[2] * iz, y = h[5] * iz;
     const float cx = fminf(fmaxf(x, -0.15f * width), 1.15f * width);
     const float cy = fminf(fmaxf(y, -0.15f * height), 1.15f * height);
+    // Jacobian of the perspective divide at the local origin, using the
+    // clamped projected center in the quotient rule.
     const float u = (h[0] - cx * h[6]) * iz;
     const float v = (h[1] - cx * h[7]) * iz;
     const float p = (h[3] - cy * h[6]) * iz;
     const float q = (h[4] - cy * h[7]) * iz;
+    // The local covariance is identity, so the estimated pixel covariance
+    // is J * J^T. Its largest eigenvalue sets the 3-sigma radius.
     const float a = u * u + v * v, b = u * p + v * q, d = p * p + q * q;
     const float delta = a - d;
     const float lambda_max = 0.5f * (a + d + sqrtf(delta * delta + 4.0f * b * b));
