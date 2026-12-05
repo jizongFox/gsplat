@@ -950,3 +950,22 @@ def test_isect_depth_keys():
         (isect_ids >> 32).sort().values, (expected[1] >> 32).sort().values
     )
 
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_selective_adam_empty_parameter():
+    from gsplat.optimizers import SelectiveAdam
+
+    # SH degree 0 leaves the higher-order SH coefficients empty: [N, 0, 3].
+    N = 8
+    means = torch.nn.Parameter(torch.randn(N, 3, device=device))
+    shN = torch.nn.Parameter(torch.zeros(N, 0, 3, device=device))
+    (means.sum() + shN.sum()).backward()
+    optimizer = SelectiveAdam(
+        [{"params": [means], "lr": 1e-2}, {"params": [shN], "lr": 1e-2}],
+        eps=1e-15,
+        betas=(0.9, 0.999),
+    )
+    optimizer.step(torch.ones(N, dtype=torch.bool, device=device))
+    # A failed kernel launch would surface at the next CUDA call.
+    torch.ones(1, device=device).add_(1)
+    torch.cuda.synchronize()
