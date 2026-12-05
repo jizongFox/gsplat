@@ -99,12 +99,15 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
     // when the mask is provided, render the background color and return
     // if this tile is labeled as False: no surfel is blended, so the other
     // outputs take the values of an empty pixel (they are allocated
-    // uninitialized)
-    if (masks != nullptr && inside && !masks[tile_id]) {
-        write_empty_surfel_pixel<COLOR_DIM, S>(
-            pix_id, backgrounds, render_colors, render_alphas, render_normals,
-            render_distort, render_median, last_ids, median_ids
-        );
+    // uninitialized). The whole tile returns, so no thread waits at a barrier
+    // the others never reach.
+    if (masks != nullptr && !masks[tile_id]) {
+        if (inside) {
+            write_empty_surfel_pixel<COLOR_DIM, S>(
+                pix_id, backgrounds, render_colors, render_alphas, render_normals,
+                render_distort, render_median, last_ids, median_ids
+            );
+        }
         return;
     }
 
