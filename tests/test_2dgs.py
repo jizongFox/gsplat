@@ -1327,23 +1327,18 @@ def test_rasterization_2dgs_center_depth_unchanged():
     torch.testing.assert_close(median[0, ..., 0][covered], z_c)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
-@pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize("forward", ["pixel", "subtile"])
-def test_rasterization_2dgs_intersection_depth_edge_on_splat(packed, forward):
-    """A splat seen almost edge-on gets its opacity from the screen-space
-    low-pass filter, and the pixel rays meet its plane far outside the splat,
-    some behind the camera. There the intersection mode blends the centre
-    depth, as 2DGS does: every depth stays within the splat's support, and the
-    opacities are those of the centre mode (no hit is skipped)."""
-    theta = math.radians(89.8)  # normal (sin, 0, cos): |cos(normal, ray)| ~ 0.004
-    scales = (0.3, 0.2)
-    scene = dict(
+def _edge_on_surfel_scene():
+    """One splat seen almost edge-on (normal (sin, 0, cos) with theta = 89.8
+    degrees: |cos(normal, ray)| ~ 0.004) at depth 3 in front of an identity
+    camera. The screen-space low-pass filter sets its opacity at every pixel it
+    covers."""
+    theta = math.radians(89.8)
+    return dict(
         means=torch.tensor([[0.0, 0.02, 3.0]], device=device),
         quats=torch.tensor(
             [[math.cos(theta / 2), 0.0, math.sin(theta / 2), 0.0]], device=device
         ),
-        scales=torch.tensor([[*scales, 1.0]], device=device),
+        scales=torch.tensor([[0.3, 0.2, 1.0]], device=device),
         opacities=torch.tensor([0.9], device=device),
         colors=torch.tensor([[0.2, 0.5, 0.7]], device=device),
         viewmats=torch.eye(4, device=device)[None],
@@ -1353,6 +1348,19 @@ def test_rasterization_2dgs_intersection_depth_edge_on_splat(packed, forward):
         width=64,
         height=48,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("forward", ["pixel", "subtile"])
+def test_rasterization_2dgs_intersection_depth_edge_on_splat(packed, forward):
+    """A splat seen almost edge-on gets its opacity from the screen-space
+    low-pass filter, and the pixel rays meet its plane far outside the splat,
+    some behind the camera. There the intersection mode blends the centre
+    depth, as 2DGS does: every depth stays within the splat's support, and the
+    opacities are those of the centre mode (no hit is skipped)."""
+    scene = _edge_on_surfel_scene()
+    scales = tuple(scene["scales"][0, :2].tolist())
     kw = dict(packed=packed, rasterize_forward=forward)
     colors_i, alphas_i, *_, median_i, _ = _render_tilted(
         scene, "RGB+ED", "intersection", **kw
@@ -1367,6 +1375,64 @@ def test_rasterization_2dgs_intersection_depth_edge_on_splat(packed, forward):
     bound = 3.4 * math.hypot(*scales)
     for depth in (colors_i[0, ..., -1], median_i[0, ..., 0]):
         assert float((depth[covered] - 3.0).abs().max()) <= bound
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("packed", [False, True])
+def test_rasterization_2dgs_intersection_depth_edge_on_splat_grad(packed):
+    """Where the low-pass filter sets the opacity, the depth the intersection
+    mode blends is the centre's camera Z, M_w.z. For the edge-on splat in front
+    of an identity camera, ED and the median are means.z at every covered
+    pixel, so their gradient with respect to the means is (0, 0, sum of the
+    weights): it reaches the means through M_w.z only, not through (u, v)."""
+    scene = _edge_on_surfel_scene()
+    with torch.no_grad():
+        _, alphas, *_ = _render_tilted(scene, "RGB+ED", "intersection")
+    covered = alphas[0, ..., 0] > 0
+    assert int(covered.sum()) > 10
+    g = torch.Generator(device=device).manual_seed(2)
+    w = torch.rand((2, *covered.shape), generator=g, device=device) * covered
+
+    means = scene["means"].clone().requires_grad_()
+    colors, _, _, _, _, median, _ = _render_tilted(
+        dict(scene, means=means), "RGB+ED", "intersection", packed=packed
+    )
+    loss = (w[0] * colors[0, ..., -1]).sum() + (w[1] * median[0, ..., 0]).sum()
+    (grad,) = torch.autograd.grad(loss, means)
+    expected = torch.tensor([[0.0, 0.0, float(w.sum())]], device=device)
+    torch.testing.assert_close(grad, expected, rtol=1e-4, atol=1e-4 * float(w.sum()))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("forward", ["pixel", "subtile"])
+def test_rasterization_2dgs_intersection_median_without_depth_channel(forward):
+    """render_mode="RGB" has no depth channel, so the intersection mode replaces
+    no colour channel: the colours and alphas are those of the centre mode, and
+    only the median takes the hit depth. Its gradient is the same as with a
+    depth channel (RGB+ED), whose colours do not enter the loss."""
+    scene = _tilted_surfel_scene()
+    kw = dict(rasterize_forward=forward)
+    colors_i, alphas_i, *_ = _render_tilted(scene, "RGB", "intersection", **kw)
+    colors_c, alphas_c, *_ = _render_tilted(scene, "RGB", "center", **kw)
+    torch.testing.assert_close(colors_i, colors_c)
+    torch.testing.assert_close(alphas_i, alphas_c)
+
+    def median_grad(render_mode):
+        means = scene["means"].clone().requires_grad_()
+        outs = _render_tilted(
+            dict(scene, means=means), render_mode, "intersection", **kw
+        )
+        median, alphas = outs[5][0, ..., 0], outs[1][0, ..., 0]
+        (grad,) = torch.autograd.grad(median.sum(), means)
+        return median.detach(), alphas.detach(), grad
+
+    median, alphas, grad = median_grad("RGB")
+    covered = alphas > 0
+    z_ref = _analytic_hit_depth(scene)
+    torch.testing.assert_close(median[covered], z_ref[covered], rtol=1e-4, atol=1e-4)
+    _, _, grad_ed = median_grad("RGB+ED")
+    assert float(grad.abs().max()) > 0
+    torch.testing.assert_close(grad, grad_ed, rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
