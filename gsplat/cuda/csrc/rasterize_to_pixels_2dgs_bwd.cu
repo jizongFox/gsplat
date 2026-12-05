@@ -2,6 +2,7 @@
 #include "helpers.cuh"
 #include "types.cuh"
 #include "2dgs.cuh"
+#include "raster_alpha_2dgs.cuh"
 #include <cooperative_groups.h>
 #include <cub/cub.cuh>
 #include <cuda_runtime.h>
@@ -13,7 +14,7 @@ namespace cg = cooperative_groups;
 /****************************************************************************
  * Rasterization to Pixels Backward Pass 2DGS
  ****************************************************************************/
-template <uint32_t COLOR_DIM, typename S>
+template <uint32_t COLOR_DIM, typename S, bool INTERSECTION>
 __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     const uint32_t C,    // number of cameras
     const uint32_t N,    // number of gaussians
@@ -36,6 +37,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     const uint32_t tile_height,
     const int32_t *__restrict__ tile_offsets, // [C, tile_height, tile_width]
     const int32_t *__restrict__ flatten_ids,  // [n_isects]
+    const bool replace_depth_channel,         // INTERSECTION: the forward composited the hit depth in the last channel (raster_alpha_2dgs.cuh)
 
     // fwd outputs
     const S *__restrict__ render_colors,    // [C, image_height, image_width,
@@ -43,6 +45,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     const S *__restrict__ render_alphas,    // [C, image_height, image_width, 1]
     const int32_t *__restrict__ last_ids,   // [C, image_height, image_width]     // the id to last gaussian that got intersected 
     const int32_t *__restrict__ median_ids, // [C, image_height, image_width]     // the id to the gaussian that brings the opacity over 0.5
+    const S *__restrict__ center_depth_moment, // [C, image_height, image_width, 1] in the intersection mode, else nullptr // sum(T_i alpha_i z_center_i) from the forward
 
     // grad outputs
     const S *__restrict__ v_render_colors,  // [C, image_height, image_width,     // RGB
@@ -93,6 +96,9 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     }
     if (v_render_distort != nullptr) {
         v_render_distort += camera_id * image_height * image_width;
+    }
+    if constexpr (INTERSECTION) {
+        center_depth_moment += camera_id * image_height * image_width;
     }
 
     // when the mask is provided, do nothing and return if
@@ -187,8 +193,18 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     S accum_d_buffer, accum_w_buffer, distort_buffer;
     if (v_render_distort != nullptr) {
         v_distort = v_render_distort[pix_id];
-        // last channel of render_colors is accumulated depth
-        accum_d_buffer = render_colors[pix_id * COLOR_DIM + COLOR_DIM - 1];
+        // total centre-depth moment sum(T_i alpha_i z_center_i): in the
+        // intersection mode the depth channel may hold hit depths, so the
+        // forward kept it; otherwise the depth channel without its background
+        if constexpr (INTERSECTION) {
+            accum_d_buffer = center_depth_moment[pix_id];
+        } else {
+            accum_d_buffer =
+                render_colors[pix_id * COLOR_DIM + COLOR_DIM - 1];
+            if (backgrounds != nullptr) {
+                accum_d_buffer -= T_final * backgrounds[COLOR_DIM - 1];
+            }
+        }
         accum_d = accum_d_buffer;
         accum_w_buffer = render_alphas[pix_id];
         accum_w = accum_w_buffer;
@@ -289,6 +305,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
             S gauss_weight_3d;    // 3D gaussian weight (using the proper intersection of UV space), per pixel
             S gauss_weight_2d;    // 2D gaussian weight (using the projected 2D mean), per pixel    
             S gauss_weight;        // minimum of 3D and 2D gaussian weights, per pixel
+            bool alpha_from_hit;   // the 3D weight gave alpha (surfel_alpha), per pixel
 
             vec2<S> s;      // normalized point of intersection on the uv, per pixel
             vec2<S> d;      // screen-space offset from the pixel to means2d
@@ -296,6 +313,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
             vec3<S> h_v;    // homogeneous plane parameter for vs, per pixel
             vec3<S> ray_cross;    // ray cross product, the ray of plane intersection, per pixel
             vec3<S> M_w;    // row M_w of the ray transform (gives depth z), per pixel
+            S z_hit = 0.f;  // camera Z of the ray-splat hit (intersection mode)
             
             /**
              * ==================================================
@@ -329,6 +347,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                 // 2D gaussian weight using the projected 2D mean
                 gauss_weight_2d = FILTER_INV_SQUARE * (d.x * d.x + d.y * d.y);
                 gauss_weight = min(gauss_weight_3d, gauss_weight_2d);
+                alpha_from_hit = gauss_weight_3d <= gauss_weight_2d;
 
                 // visibility and alpha
                 const S sigma = 0.5f * gauss_weight;
@@ -339,12 +358,28 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                 if (sigma < 0.f || alpha < 1.f / 255.f) {
                     valid = false;
                 }
+                // the forward's rule for the hit depth (surfel_hit_depth)
+                if constexpr (INTERSECTION) {
+                    if (valid &&
+                        !surfel_hit_depth<S>(s, M_w, alpha_from_hit, z_hit)) {
+                        valid = false;
+                    }
+                }
             }
 
             // if all threads are inactive in this warp, skip this loop
             if (!warp.any(valid)) {
                 continue;
             }
+
+            // the per-pixel value the forward composited in channel k
+            const auto surfel_value = [&](const uint32_t tt, const uint32_t k) {
+                return is_hit_depth_channel<COLOR_DIM, INTERSECTION>(
+                           k, replace_depth_channel
+                       )
+                           ? z_hit
+                           : rgbs_batch[tt * COLOR_DIM + k];
+            };
 
             /**
              * ==================================================
@@ -373,6 +408,9 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
             // opacity gradients
             S v_opacity_local = 0.f;
 
+            // gradient of the hit depth z_hit (intersection mode)
+            S v_z_hit = 0.f;
+
             // initialize everything to 0, only set if the lane is valid
             /**
              * ==================================================
@@ -383,9 +421,13 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
 
                 // gradient contribution from median depth
                 if (batch_end - t == median_idx) {
-                    // v_median is a special gradient input from forward pass
-                    // not yet clear what this is for
-                    v_rgb_local[COLOR_DIM - 1] += v_median;
+                    // the median is this surfel's depth: its hit depth or its
+                    // centre depth
+                    if constexpr (INTERSECTION) {
+                        v_z_hit += v_median;
+                    } else {
+                        v_rgb_local[COLOR_DIM - 1] += v_median;
+                    }
                 }
 
                 /**
@@ -404,14 +446,21 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                 const S fac = alpha * T;
                 GSPLAT_PRAGMA_UNROLL
                 for (uint32_t k = 0; k < COLOR_DIM; ++k) {
-                    v_rgb_local[k] += fac * v_render_c[k];
+                    if (is_hit_depth_channel<COLOR_DIM, INTERSECTION>(
+                            k, replace_depth_channel
+                        )) {
+                        // the forward composited the hit depth here
+                        v_z_hit += fac * v_render_c[k];
+                    } else {
+                        v_rgb_local[k] += fac * v_render_c[k];
+                    }
                 }
 
                 // d(rendered feature)/d(alpha_i) is the direct term T * c_i
                 // minus the attenuation of farther entries, buffer / (1 - alpha_i).
                 S v_alpha = 0.f;
                 for (uint32_t k = 0; k < COLOR_DIM; ++k) {
-                    v_alpha += (rgbs_batch[t * COLOR_DIM + k] * T - buffer[k] * ra) * v_render_c[k];
+                    v_alpha += (surfel_value(t, k) * T - buffer[k] * ra) * v_render_c[k];
                 }
 
                 /*
@@ -448,7 +497,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
 
                 // contribution from distortion
                 if (v_render_distort != nullptr) {
-                    // last channel of colors is depth
+                    // centre depth (the distortion never uses the hit depth)
                     S depth = rgbs_batch[t * COLOR_DIM + COLOR_DIM - 1];
                     S dl_dw =
                         2.0f *
@@ -459,7 +508,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                     accum_d_buffer -= fac * depth;
                     accum_w_buffer -= fac;
                     distort_buffer += dl_dw * fac;
-                    // df / d(depth). put it in the last channel of v_rgb
+                    // df / d(depth). put it in the centre depth channel of v_rgb
                     v_rgb_local[COLOR_DIM - 1] +=
                         2.0f * fac * (2.0f - 2.0f * T - accum_w + fac) *
                         v_distort;
@@ -469,39 +518,42 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                  * 2DGS backward pass: compute gradients of d_out / d_G_i and d_G_i w.r.t geometry parameters
                  * ==================================================
                  */
+                // backward through the projective transform from the gradient
+                // of the intersection s = (u, v) to the ray transform
+                // @see rasterize_to_pixels_2dgs_fwd.cu to understand what is going on here
+                const auto backward_s = [&](const vec2<S> v_s) {
+                    const S v_sx_pz = v_s.x / ray_cross.z;
+                    const S v_sy_pz = v_s.y / ray_cross.z;
+                    const vec3<S> v_ray_cross = {
+                        v_sx_pz, v_sy_pz, -(v_sx_pz * s.x + v_sy_pz * s.y)
+                    };
+                    const vec3<S> v_h_u = glm::cross(h_v, v_ray_cross);
+                    const vec3<S> v_h_v = glm::cross(v_ray_cross, h_u);
+
+                    // derivative of ray-primitive intersection uv coordinates w.r.t. transformation (geometry) coefficients
+                    v_M_u_local = {-v_h_u.x, -v_h_u.y, -v_h_u.z};
+                    v_M_v_local = {-v_h_v.x, -v_h_v.y, -v_h_v.z};
+                    v_M_w_local = {
+                        px * v_h_u.x + py * v_h_v.x,
+                        px * v_h_u.y + py * v_h_v.y,
+                        px * v_h_u.z + py * v_h_v.z
+                    };
+                };
+                // gradient of s through alpha; the intersection mode adds the
+                // hit depth's below before going through the projective transform
+                vec2<S> v_s = {0.f, 0.f};
                 if (opac * vis <= 0.999f) {
-                    S v_depth = 0.f;
                     // d(a_i * G_i) / d(G_i) = a_i
                     const S v_G = opac * v_alpha;
 
                     // case 1: in the forward pass, the proper ray-primitive intersection is used
-                    if (gauss_weight_3d <= gauss_weight_2d) {
+                    if (alpha_from_hit) {
 
                         // derivative of G_i w.r.t. ray-primitive intersection uv coordinates
-                        const vec2<S> v_s = {
-                            v_G * -vis * s.x + v_depth * M_w.x,
-                            v_G * -vis * s.y + v_depth * M_w.y
-                        };
-
-                        // backward through the projective transform
-                        // @see rasterize_to_pixels_2dgs_fwd.cu to understand what is going on here
-                        const vec3<S> v_z_M_w = {s.x, s.y, 1.0};
-                        const S v_sx_pz = v_s.x / ray_cross.z;
-                        const S v_sy_pz = v_s.y / ray_cross.z;
-                        const vec3<S> v_ray_cross = {
-                            v_sx_pz, v_sy_pz, -(v_sx_pz * s.x + v_sy_pz * s.y)
-                        };
-                        const vec3<S> v_h_u = glm::cross(h_v, v_ray_cross);
-                        const vec3<S> v_h_v = glm::cross(v_ray_cross, h_u);
-
-                        // derivative of ray-primitive intersection uv coordinates w.r.t. transformation (geometry) coefficients
-                        v_M_u_local = {-v_h_u.x, -v_h_u.y, -v_h_u.z};
-                        v_M_v_local = {-v_h_v.x, -v_h_v.y, -v_h_v.z};
-                        v_M_w_local = {
-                            px * v_h_u.x + py * v_h_v.x + v_depth * v_z_M_w.x,
-                            px * v_h_u.y + py * v_h_v.y + v_depth * v_z_M_w.y,
-                            px * v_h_u.z + py * v_h_v.z + v_depth * v_z_M_w.z
-                        };
+                        v_s = {v_G * -vis * s.x, v_G * -vis * s.y};
+                        if constexpr (!INTERSECTION) {
+                            backward_s(v_s);
+                        }
 
                     // case 2: in the forward pass, the 2D gaussian projected gaussian weight is used
                     } else {
@@ -518,12 +570,26 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                     v_opacity_local = vis * v_alpha;
                 }
 
+                // the gradient of z_hit, whether or not alpha was clamped
+                // (surfel_hit_depth_vjp); s then goes through the projective
+                // transform once, with alpha's part
+                if constexpr (INTERSECTION) {
+                    vec3<S> v_M_w_hit = {0.f, 0.f, 0.f};
+                    surfel_hit_depth_vjp<S>(
+                        s, M_w, alpha_from_hit, v_z_hit, v_s, v_M_w_hit
+                    );
+                    if (alpha_from_hit) {
+                        backward_s(v_s); // sets v_M_u/v/w_local
+                    }
+                    v_M_w_local += v_M_w_hit;
+                }
+
                 /**
                  * Update the cumulative "later" gaussian contributions, used in derivatives of render with respect to alphas
                  */
                 GSPLAT_PRAGMA_UNROLL
                 for (uint32_t k = 0; k < COLOR_DIM; ++k) {
-                    buffer[k] += rgbs_batch[t * COLOR_DIM + k] * fac;
+                    buffer[k] += surfel_value(t, k) * fac;
                 }
 
                 /**
@@ -635,7 +701,12 @@ call_kernel_with_dim(
     const torch::Tensor &v_render_distort, // [C, image_height, image_width, 1]
     const torch::Tensor &v_render_median,  // [C, image_height, image_width, 1]
     // options
-    bool absgrad
+    bool absgrad,
+    // depth (raster_alpha_2dgs.cuh), as in the forward, and the forward's
+    // centre-depth moment (intersection mode only)
+    const bool intersection,
+    const bool replace_depth_channel,
+    const at::optional<torch::Tensor> &center_depth_moment // [C, image_height, image_width, 1]
 ) {
 
     GSPLAT_DEVICE_GUARD(means2d);
@@ -660,6 +731,20 @@ call_kernel_with_dim(
     }
     if (masks.has_value()) {
         GSPLAT_CHECK_INPUT(masks.value());
+    }
+    // The intersection mode's distortion backward reads the moment the forward
+    // kept; without it its gradient would silently be lost.
+    TORCH_CHECK(
+        center_depth_moment.has_value() == intersection,
+        "the centre-depth moment of the forward is needed in, and only in, the "
+        "intersection mode"
+    );
+    if (intersection) {
+        GSPLAT_CHECK_INPUT(center_depth_moment.value());
+        TORCH_CHECK(
+            center_depth_moment.value().sizes() == render_alphas.sizes(),
+            "center_depth_moment must have the shape of render_alphas"
+        );
     }
 
     bool packed = means2d.dim() == 2;
@@ -694,10 +779,12 @@ call_kernel_with_dim(
              sizeof(float) * COLOR_DIM + sizeof(float) * 3);
         at::cuda::CUDAStream stream = at::cuda::getCurrentCUDAStream();
 
+        const auto kernel =
+            intersection
+                ? rasterize_to_pixels_bwd_2dgs_kernel<CDIM, float, true>
+                : rasterize_to_pixels_bwd_2dgs_kernel<CDIM, float, false>;
         if (cudaFuncSetAttribute(
-                rasterize_to_pixels_bwd_2dgs_kernel<CDIM, float>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                shared_mem
+                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_mem
             ) != cudaSuccess) {
             AT_ERROR(
                 "Failed to set maximum shared memory size (requested ",
@@ -705,8 +792,7 @@ call_kernel_with_dim(
                 " bytes), try lowering tile_size."
             );
         }
-        rasterize_to_pixels_bwd_2dgs_kernel<CDIM, float>
-            <<<blocks, threads, shared_mem, stream>>>(
+        kernel<<<blocks, threads, shared_mem, stream>>>(
                 C,
                 N,
                 n_isects,
@@ -726,10 +812,13 @@ call_kernel_with_dim(
                 tile_height,
                 tile_offsets.data_ptr<int32_t>(),
                 flatten_ids.data_ptr<int32_t>(),
+                replace_depth_channel,
                 render_colors.data_ptr<float>(),
                 render_alphas.data_ptr<float>(),
                 last_ids.data_ptr<int32_t>(),
                 median_ids.data_ptr<int32_t>(),
+                intersection ? center_depth_moment.value().data_ptr<float>()
+                             : nullptr,
                 v_render_colors.data_ptr<float>(),
                 v_render_alphas.data_ptr<float>(),
                 v_render_normals.data_ptr<float>(),
@@ -807,11 +896,20 @@ rasterize_to_pixels_bwd_2dgs_tensor(
     const torch::Tensor &v_render_distort, // [C, image_height, image_width, 1]
     const torch::Tensor &v_render_median,  // [C, image_height, image_width, 1]
     // options
-    bool absgrad
+    bool absgrad,
+    // depth, as passed to the forward, and the forward's centre-depth moment
+    // (intersection mode only)
+    const bool intersection_depth,
+    const bool replace_depth_channel,
+    const at::optional<torch::Tensor> &center_depth_moment // [C, image_height, image_width, 1]
 ) {
 
     GSPLAT_CHECK_INPUT(colors);
     uint32_t COLOR_DIM = colors.size(-1);
+    TORCH_CHECK(
+        intersection_depth || !replace_depth_channel,
+        "replace_depth_channel needs intersection_depth"
+    );
 
 #define __GS__CALL_(N)                                                         \
     case N:                                                                    \
@@ -837,7 +935,10 @@ rasterize_to_pixels_bwd_2dgs_tensor(
             v_render_normals,                                                  \
             v_render_distort,                                                  \
             v_render_median,                                                   \
-            absgrad                                                            \
+            absgrad,                                                           \
+            intersection_depth,                                                \
+            replace_depth_channel,                                             \
+            center_depth_moment                                                \
         );
 
     switch (COLOR_DIM) {

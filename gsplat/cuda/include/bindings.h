@@ -380,6 +380,7 @@ std::tuple<
     torch::Tensor,
     torch::Tensor,
     torch::Tensor,
+    torch::Tensor,
     torch::Tensor>
 rasterize_to_pixels_fwd_2dgs_tensor(
     // Gaussian parameters
@@ -397,7 +398,12 @@ rasterize_to_pixels_fwd_2dgs_tensor(
     // intersections
     const torch::Tensor &tile_offsets, // [C, tile_height, tile_width]
     const torch::Tensor &flatten_ids,   // [n_isects]
-    const bool subtile
+    const bool subtile,
+    // depth (raster_alpha_2dgs.cuh); the last channel of colors is the centre
+    // depth. The last output is sum(T_i alpha_i z_center_i) in the intersection
+    // mode, for the backward, and undefined otherwise.
+    const bool intersection_depth,   // the median (and the depth channel) take the hit depth
+    const bool replace_depth_channel // the hit depth replaces the last channel
 );
 
 std::tuple<
@@ -437,7 +443,12 @@ rasterize_to_pixels_bwd_2dgs_tensor(
     const torch::Tensor &v_render_distort, // [C, image_height, image_width, 1]
     const torch::Tensor &v_render_median,  // [C, image_height, image_width, 1]
     // options
-    bool absgrad
+    bool absgrad,
+    // depth, as passed to the forward, and the forward's centre-depth moment,
+    // required in, and only in, the intersection mode
+    const bool intersection_depth,
+    const bool replace_depth_channel,
+    const at::optional<torch::Tensor> &center_depth_moment // [C, image_height, image_width, 1]
 );
 
 std::tuple<torch::Tensor, torch::Tensor>

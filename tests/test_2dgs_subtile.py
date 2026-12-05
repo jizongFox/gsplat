@@ -16,7 +16,16 @@ import torch
 from gsplat._helper import load_test_data
 
 device = torch.device("cuda:0")
-OUTPUTS = ("colors", "alphas", "normals", "distort", "median", "last_ids", "median_ids")
+OUTPUTS = (
+    "colors",
+    "alphas",
+    "normals",
+    "distort",
+    "median",
+    "last_ids",
+    "median_ids",
+    "center_depth",
+)
 
 
 def _raw(
@@ -32,8 +41,12 @@ def _raw(
     forward,
     backgrounds=None,
     masks=None,
+    depth_source="center",
+    replace_depth_channel=False,
 ):
-    """The CUDA op: all seven outputs."""
+    """The CUDA op: all eight outputs (the last one, the centre-depth moment,
+    is None outside the intersection mode). The last colour channel is the
+    centre depth."""
     from gsplat.cuda._wrapper import _make_lazy_cuda_func
 
     return _make_lazy_cuda_func("rasterize_to_pixels_fwd_2dgs")(
@@ -50,11 +63,16 @@ def _raw(
         offsets,
         ids,
         forward == "subtile",
+        depth_source == "intersection",
+        replace_depth_channel,
     )
 
 
 def _assert_same(out, ref):
     for name, a, b in zip(OUTPUTS, out, ref):
+        if a is None or b is None:
+            assert a is None and b is None, name
+            continue
         assert torch.equal(a, b) or torch.allclose(
             a, b, rtol=0, atol=0, equal_nan=True
         ), name
@@ -116,7 +134,15 @@ def _garden(channels, width=250, height=170, packed=False):
     )
 
 
-def _raw_scene(s, forward, masks=None, backgrounds=True):
+# depth arguments of the raw op: the centre mode, and the intersection mode
+# with the hit depth composited in the depth channel
+DEPTHS = {
+    "center": {},
+    "intersection": dict(depth_source="intersection", replace_depth_channel=True),
+}
+
+
+def _raw_scene(s, forward, masks=None, backgrounds=True, **depth):
     return _raw(
         s["means2d"],
         s["rt"],
@@ -130,18 +156,20 @@ def _raw_scene(s, forward, masks=None, backgrounds=True):
         forward,
         s["backgrounds"] if backgrounds else None,
         masks,
+        **depth,
     )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("depth", sorted(DEPTHS))
 @pytest.mark.parametrize("channels", [1, 2, 3, 4, 8, 16, 32, 33, 64])
-def test_2dgs_subtile_forward_is_identical(channels):
+def test_2dgs_subtile_forward_is_identical(channels, depth):
     # 250x170 leaves partial edge tiles; 1-4 channels are staged in shared memory
     s = _garden(channels)
     for backgrounds in (True, False):
         _assert_same(
-            _raw_scene(s, "subtile", backgrounds=backgrounds),
-            _raw_scene(s, "pixel", backgrounds=backgrounds),
+            _raw_scene(s, "subtile", backgrounds=backgrounds, **DEPTHS[depth]),
+            _raw_scene(s, "pixel", backgrounds=backgrounds, **DEPTHS[depth]),
         )
 
 
@@ -152,8 +180,61 @@ def test_2dgs_subtile_forward_packed():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_2dgs_backward_needs_the_centre_moment_in_intersection_mode():
+    """The intersection mode's distortion backward reads the centre-depth
+    moment the forward kept. The raw backward op refuses to run without it,
+    rather than dropping the distortion gradient, and refuses one in the centre
+    mode."""
+    from gsplat.cuda._wrapper import _make_lazy_cuda_func
+
+    s = _garden(4)
+    backward = _make_lazy_cuda_func("rasterize_to_pixels_bwd_2dgs")
+
+    def run(depth, moment):
+        colors, alphas, normals, distort, median, last_ids, median_ids, kept = (
+            _raw_scene(s, "pixel", **DEPTHS[depth])
+        )
+        intersection = depth == "intersection"
+        return backward(
+            s["means2d"],
+            s["rt"],
+            s["colors"],
+            s["opacities"],
+            s["normals"],
+            s["backgrounds"],
+            None,
+            s["width"],
+            s["height"],
+            16,
+            s["offsets"],
+            s["ids"],
+            colors,
+            alphas,
+            last_ids,
+            median_ids,
+            torch.ones_like(colors),
+            torch.ones_like(alphas),
+            torch.ones_like(normals),
+            torch.ones_like(distort),
+            torch.ones_like(median),
+            False,
+            intersection,
+            intersection,
+            {"kept": kept, "none": None, "zeros": torch.zeros_like(alphas)}[moment],
+        )
+
+    run("intersection", "kept")
+    run("center", "kept")  # None
+    with pytest.raises(RuntimeError, match="centre-depth moment"):
+        run("intersection", "none")
+    with pytest.raises(RuntimeError, match="centre-depth moment"):
+        run("center", "zeros")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("depth_source", ["center", "intersection"])
 @pytest.mark.parametrize("channels", [4, 8])
-def test_2dgs_subtile_backward_matches(channels):
+def test_2dgs_subtile_backward_matches(channels, depth_source):
     from gsplat.cuda._wrapper import rasterize_to_pixels_2dgs
 
     s = _garden(channels)
@@ -180,6 +261,8 @@ def test_2dgs_subtile_backward_matches(channels):
             absgrad=True,
             distloss=True,
             forward=forward,
+            depth_source=depth_source,
+            depth_channel=-1,
         )
         torch.manual_seed(13)
         loss = sum((o * torch.randn_like(o)).sum() for o in outs)
@@ -198,8 +281,9 @@ def test_2dgs_subtile_backward_matches(channels):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("depth_source", ["center", "intersection"])
 @pytest.mark.parametrize("packed", [False, True])
-def test_rasterization_2dgs_subtile_forward(packed):
+def test_rasterization_2dgs_subtile_forward(packed, depth_source):
     from gsplat.rendering import rasterization_2dgs
 
     means, quats, scales, opacities, colors, viewmats, Ks, _, _ = load_test_data(
@@ -225,6 +309,7 @@ def test_rasterization_2dgs_subtile_forward(packed):
             distloss=True,
             depth_mode="median",
             rasterize_forward=forward,
+            depth_source=depth_source,
         )
         images = [o for o in outs[:6] if o is not None]
         torch.manual_seed(13)
@@ -249,9 +334,10 @@ def _poison_allocator(*shapes):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("depth", sorted(DEPTHS))
 @pytest.mark.parametrize("forward", ["pixel", "subtile"])
 @pytest.mark.parametrize("channels", [4, 8])
-def test_2dgs_masked_tiles_render_empty_pixels(forward, channels):
+def test_2dgs_masked_tiles_render_empty_pixels(forward, channels, depth):
     s = _garden(channels)
     C, H, W = len(s["offsets"]), s["height"], s["width"]
     torch.manual_seed(3)
@@ -268,23 +354,27 @@ def test_2dgs_masked_tiles_render_empty_pixels(forward, channels):
             (C, H, W, 3),
             (C, H, W, 1),
             (C, H, W, 1),
+            (C, H, W, 1),
         )
-        colors, alphas, normals, distort, median, last_ids, median_ids = _raw_scene(
-            s, forward, masks
-        )
+        out = _raw_scene(s, forward, masks, **DEPTHS[depth])
+        colors, alphas, normals, distort, median, last_ids, median_ids, center = out
         assert bool(masked.any()) and bool((~masked).any())
         bg = s["backgrounds"][:, None, None, :].expand_as(colors)
         assert torch.equal(colors[masked], bg[masked])
-        for t in (alphas, normals, distort, median):
+        planes = (alphas, normals, distort, median)
+        if depth == "intersection":
+            planes += (center,)
+        for t in planes:
             assert bool((t[masked] == 0).all())
         assert bool((last_ids[masked] == 0).all()) and bool(
             (median_ids[masked] == 0).all()
         )
     # unmasked pixels: as without masks, and the same in both kernels
-    full = _raw_scene(s, "pixel")
-    out = _raw_scene(s, forward, masks)
+    full = _raw_scene(s, "pixel", **DEPTHS[depth])
+    out = _raw_scene(s, forward, masks, **DEPTHS[depth])
     for a, b in zip(out, full):
-        assert torch.equal(a[~masked], b[~masked])
+        if a is not None:
+            assert torch.equal(a[~masked], b[~masked])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
@@ -389,7 +479,7 @@ def _random_tile_surfels(seed, n=2048):
     return to(means2d), to(rt.reshape(n, 3, 3)), to(colors), to(opac), to(normals)
 
 
-def _tile_raw(inputs, forward):
+def _tile_raw(inputs, forward, **depth):
     n = inputs[0].shape[1]
     return _raw(
         *inputs,
@@ -398,6 +488,7 @@ def _tile_raw(inputs, forward):
         torch.zeros((1, 1, 1), dtype=torch.int32, device=device),
         torch.arange(n, dtype=torch.int32, device=device),
         forward,
+        **depth,
     )
 
 
@@ -405,9 +496,10 @@ def _tile_raw(inputs, forward):
 @pytest.mark.parametrize("seed", range(12))
 def test_2dgs_subtile_random_single_tile(seed):
     inputs = _random_tile_surfels(seed)
-    ref = _tile_raw(inputs, "pixel")
-    assert float(ref[1].max()) > 0  # the default kernel blends something
-    _assert_same(_tile_raw(inputs, "subtile"), ref)
+    for depth in DEPTHS.values():
+        ref = _tile_raw(inputs, "pixel", **depth)
+        assert float(ref[1].max()) > 0  # the default kernel blends something
+        _assert_same(_tile_raw(inputs, "subtile", **depth), ref)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
@@ -423,7 +515,10 @@ def test_2dgs_subtile_nonfinite_inputs():
     rt[0, 5::71, 0, 0] = float("nan")
     opac[0, 5::71] = 0.0
     inputs = (means2d, rt, colors, opac, normals)
-    _assert_same(_tile_raw(inputs, "subtile"), _tile_raw(inputs, "pixel"))
+    for depth in DEPTHS.values():
+        _assert_same(
+            _tile_raw(inputs, "subtile", **depth), _tile_raw(inputs, "pixel", **depth)
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
