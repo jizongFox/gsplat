@@ -74,6 +74,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
 
     tile_offsets += camera_id * tile_height * tile_width;
     render_alphas += camera_id * image_height * image_width;
+    render_colors += camera_id * image_height * image_width * COLOR_DIM;
     
     last_ids += camera_id * image_height * image_width;
     median_ids += camera_id * image_height * image_width;
