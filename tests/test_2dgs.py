@@ -1420,21 +1420,41 @@ def test_rasterization_2dgs_intersection_depth_grad_finite_difference(packed):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
 @pytest.mark.parametrize("depth_source", ["center", "intersection"])
-def test_rasterization_2dgs_depth_channel_with_padded_features(depth_source):
+def test_rasterization_2dgs_depth_channel_with_padded_features(
+    depth_source, monkeypatch
+):
     """5 features + depth = 6 channels are padded to 8 before the kernel: the
-    depth stays channel 5, not the last (padded) channel."""
+    depth stays channel 5, not the last (padded) channel. The backward also
+    multiplies the padding by its zero output gradients, so the padding must be
+    zero: torch.empty returns NaN here, to stand for uninitialised memory."""
     scene = _tilted_surfel_scene()
     base_colors, base_alphas, *_, base_median, _ = _render_tilted(
         scene, "RGB+ED", depth_source
     )
     g = torch.Generator(device=device).manual_seed(1)
     feats = torch.rand((1, 5), generator=g, device=device)
-    # the padding is allocated uninitialized: leave NaN in the allocator
-    poison = torch.full((128,), float("nan"), device=device)
-    del poison
+
+    real_empty = torch.empty
+
+    def nan_empty(*args, **kwargs):
+        t = real_empty(*args, **kwargs)
+        return t.fill_(float("nan")) if t.is_floating_point() else t
+
+    monkeypatch.setattr(torch, "empty", nan_empty)
+    leaves = {
+        k: scene[k].clone().requires_grad_()
+        for k in ("means", "quats", "scales", "opacities")
+    }
+    leaves["colors"] = feats.requires_grad_()
     colors, alphas, *_, median, _ = _render_tilted(
-        dict(scene, colors=feats), "RGB+ED", depth_source
+        dict(scene, **leaves), "RGB+ED", depth_source
     )
+    grads = torch.autograd.grad(
+        colors.sum() + alphas.sum() + median.sum(), list(leaves.values())
+    )
+    for name, grad in zip(leaves, grads):
+        assert bool(torch.isfinite(grad).all()), name
+    colors, alphas, median = colors.detach(), alphas.detach(), median.detach()
     assert colors.shape[-1] == 6
     covered = alphas[0, ..., 0] > 0
     torch.testing.assert_close(alphas, base_alphas)
