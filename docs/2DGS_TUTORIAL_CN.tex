@@ -69,7 +69,6 @@
 本文讲解 gsplat 里 2D Gaussian Splatting（2DGS）的实现：一个 splat 怎样投影到屏幕、怎样决定它覆盖哪些
 tile、每个像素的权重怎样计算、梯度怎样传回去。每个公式都对应到具体的函数和变量名。文中的公式都用 float64
 数值验证过，附录~\ref{app:verify} 有一个可以自己运行的小例子。内容与 \code{docs/2DGS_TUTORIAL_CN.md} 相同。
-Compact Box 的实现细节另见 \code{COMPACT_BOX_2DGS.md}、\code{COMPACT_BOX_SWEEP_CN.md}、\code{COMPACT_BOX_MATH.md}。
 \end{abstract}
 
 \tableofcontents
@@ -684,8 +683,8 @@ $\boldsymbol{\mu}\T A \boldsymbol{\mu} + 2\vect{b}\T\boldsymbol{\mu} + \gamma = 
 \item \textbf{椭圆}：\code{cb_derive_q_from_ray_transform} 按第~\ref{sec:complete} 节求出中心 $\boldsymbol{\mu}$ 和
   $Q = \Sigma^{-1}$，保留区域是 $(\vect{r} - \boldsymbol{\mu})\T Q (\vect{r} - \boldsymbol{\mu}) \le \tau^2$。如果推导中的
   分母接近 0（$|S_{22}|$、$|\det A|$ 或 $|\kappa|$ 不超过 $10^{-12}$），或者 $Q$ 不正定，就退回粗选的正方形范围。
-\item \textbf{实现}：\code{compact_box_impl="rect_min"} 对每个 tile 求二次型在矩形上的最小值；\code{"sweep"}（默认）
-  按行或按列扫描，直接求出每一条带覆盖的 tile 区间。细节见 \code{COMPACT_BOX_SWEEP_CN.md}、\code{COMPACT_BOX_MATH.md}。
+\item \textbf{实现}：\code{compact_box_impl="rect_min"} 对每个 tile 求二次型在矩形上的最小值（\code{tile_intersects_cb}）；\code{"sweep"}（默认）
+  按行或按列扫描，直接求出每一条带覆盖的 tile 区间（\path{isect_tiles.cu} 中的 \code{cb_emit_or_count_sweep}）。
 \item \textbf{两处近似}：和第~\ref{sec:radius} 节一样，把 $1\sigma$ 椭圆绕中心放大 $\tau$ 倍，只是 $\tau\sigma$
   圆投影的近似；另外它没有考虑光栅化中的屏幕空间低通项（第~\ref{sec:alpha} 节）。
 \end{itemize}
