@@ -297,21 +297,14 @@ def fully_fused_projection(
         which will be converted to covariances internally in a fused CUDA kernel. Either `covars` or
         {`quats`, `scales`} should be provided.
 
-    .. warning::
-
-        The backward pass computes only the existing partial gradient with respect to
-        camera intrinsics `Ks`. It uses the projected-mean VJP and pinhole-style
-        `fx`, `fy`, `cx`, and `cy` terms. Gradients through projected covariance,
-        conic, and compensation paths are not included, and non-pinhole camera
-        models reuse this partial intrinsic gradient.
-
     Args:
         means: Gaussian means. [N, 3]
         covars: Gaussian covariances (flattened upper triangle). [N, 6] Optional.
         quats: Quaternions (No need to be normalized). [N, 4] Optional.
         scales: Scales. [N, 3] Optional.
-        viewmats: Camera-to-world matrices. [C, 4, 4]
-        Ks: Camera intrinsics. [C, 3, 3]
+        viewmats: World-to-camera matrices. [C, 4, 4]
+        Ks: Camera intrinsics. [C, 3, 3]. Only `fx`, `fy`, `cx` and `cy` are used,
+          so the other entries receive zero gradient.
         width: Image width.
         height: Image height.
         eps2d: A epsilon added to the 2D covariance for numerical stability. Default: 0.3.
@@ -885,194 +878,6 @@ class _WorldToCam(torch.autograd.Function):
         return v_means, v_covars, v_viewmats
 
 
-# NOTE: 3DGS `Ks` gradients intentionally mirror the historical unpacked path.
-# They are partial: only projected-mean VJPs are propagated through pinhole-style
-# fx/fy/cx/cy terms. Covariance, conic, compensation, and camera-model-specific
-# intrinsic derivative paths are not included here.
-def _grad_K_reference(
-    *,
-    means: Tensor,
-    viewmats: Tensor,
-    v_means2d: Tensor,
-    width: int,
-    height: int,
-) -> Tensor:
-    # ``means2d`` is already expressed in pixel coordinates.  Its upstream
-    # gradient must not receive another width/height scaling.
-    v_means2d_ = v_means2d
-    means3d_cam = torch.matmul(
-        means, viewmats[:, :3, :3].transpose(1, 2)
-    ) + viewmats[:, :3, 3].unsqueeze(1)
-
-    grad_uv_k4: Float[Tensor, "n 2 4"] = torch.zeros(
-        *means3d_cam.shape[:2],
-        2,
-        4,
-        device=viewmats.device,
-        dtype=torch.float32,
-    )
-    z = means3d_cam[..., 2] + 1e-8
-    grad_uv_k4[..., 0, 0] = means3d_cam[..., 0] / z  # du/dfx
-    grad_uv_k4[..., 1, 1] = means3d_cam[..., 1] / z  # dv/dfy
-    grad_uv_k4[..., 0, 2] = 1  # du/dcx
-    grad_uv_k4[..., 1, 3] = 1  # dv/dcy
-
-    grad_k = torch.einsum("bnj,bnjk->bnk", v_means2d_[:, :, :2], grad_uv_k4).sum(
-        dim=1
-    )
-    grad_K = torch.zeros(
-        viewmats.shape[0], 3, 3, device=viewmats.device, dtype=torch.float32
-    )
-    grad_K[:, 0, 0] = grad_k[:, 0]
-    grad_K[:, 1, 1] = grad_k[:, 1]
-    grad_K[:, 0, 2] = grad_k[:, 2]
-    grad_K[:, 1, 2] = grad_k[:, 3]
-    return grad_K
-
-
-def _grad_K_direct(
-    *,
-    means: Tensor,
-    viewmats: Tensor,
-    v_means2d: Tensor,
-    width: int,
-    height: int,
-) -> Tensor:
-    means3d_cam = torch.matmul(
-        means, viewmats[:, :3, :3].transpose(1, 2)
-    ) + viewmats[:, :3, 3].unsqueeze(1)
-    # Match the forward pinhole projection, which uses z directly.
-    z = means3d_cam[..., 2] + 1e-8
-    v_u = v_means2d[..., 0]
-    v_v = v_means2d[..., 1]
-
-    grad_K = torch.zeros(
-        viewmats.shape[0], 3, 3, device=viewmats.device, dtype=torch.float32
-    )
-    grad_K[:, 0, 0] = (v_u * means3d_cam[..., 0] / z).sum(dim=1)
-    grad_K[:, 1, 1] = (v_v * means3d_cam[..., 1] / z).sum(dim=1)
-    grad_K[:, 0, 2] = v_u.sum(dim=1)
-    grad_K[:, 1, 2] = v_v.sum(dim=1)
-    return grad_K
-
-
-def _grad_K_packed_direct(
-    *,
-    means: Tensor,
-    viewmats: Tensor,
-    camera_ids: Tensor,
-    gaussian_ids: Tensor,
-    v_means2d: Tensor,
-    width: int,
-    height: int,
-) -> Tensor:
-    means_i = means[gaussian_ids]
-    viewmats_i = viewmats[camera_ids]
-    means3d_cam = torch.bmm(
-        means_i[:, None, :], viewmats_i[:, :3, :3].transpose(1, 2)
-    ).squeeze(1) + viewmats_i[:, :3, 3]
-    z = means3d_cam[:, 2] + 1e-8
-    v_u = v_means2d[:, 0]
-    v_v = v_means2d[:, 1]
-
-    grad_k_entries = torch.stack(
-        [
-            v_u * means3d_cam[:, 0] / z,
-            v_v * means3d_cam[:, 1] / z,
-            v_u,
-            v_v,
-        ],
-        dim=-1,
-    ).to(torch.float32)
-    grad_k = torch.zeros(
-        viewmats.shape[0], 4, device=viewmats.device, dtype=torch.float64
-    )
-    grad_k.index_add_(0, camera_ids, grad_k_entries.to(torch.float64))
-    grad_k = grad_k.to(torch.float32)
-
-    grad_K = torch.zeros(
-        viewmats.shape[0], 3, 3, device=viewmats.device, dtype=torch.float32
-    )
-    grad_K[:, 0, 0] = grad_k[:, 0]
-    grad_K[:, 1, 1] = grad_k[:, 1]
-    grad_K[:, 0, 2] = grad_k[:, 2]
-    grad_K[:, 1, 2] = grad_k[:, 3]
-    return grad_K
-
-
-def _grad_K_visible_single_camera(
-    *,
-    means: Tensor,
-    viewmats: Tensor,
-    v_means2d: Tensor,
-    radii: Tensor,
-    width: int,
-    height: int,
-) -> Tensor:
-    if viewmats.shape[0] != 1:
-        return _grad_K_direct(
-            means=means,
-            viewmats=viewmats,
-            v_means2d=v_means2d,
-            width=width,
-            height=height,
-        )
-
-    visible = radii[0] > 0
-    if not bool(visible.any()):
-        return torch.zeros(
-            viewmats.shape[0], 3, 3, device=viewmats.device, dtype=torch.float32
-        )
-
-    return _grad_K_direct(
-        means=means[visible],
-        viewmats=viewmats,
-        v_means2d=v_means2d[:, visible, :],
-        width=width,
-        height=height,
-    )
-
-
-def _grad_K_from_env(
-    *,
-    means: Tensor,
-    viewmats: Tensor,
-    v_means2d: Tensor,
-    radii: Tensor,
-    width: int,
-    height: int,
-) -> Tensor:
-    impl = os.environ.get("GSPLAT_GRAD_K_IMPL", "direct").lower()
-    if impl == "reference":
-        return _grad_K_reference(
-            means=means,
-            viewmats=viewmats,
-            v_means2d=v_means2d,
-            width=width,
-            height=height,
-        )
-    if impl == "direct":
-        return _grad_K_direct(
-            means=means,
-            viewmats=viewmats,
-            v_means2d=v_means2d,
-            width=width,
-            height=height,
-        )
-    if impl in {"visible", "visible_single_camera"}:
-        return _grad_K_visible_single_camera(
-            means=means,
-            viewmats=viewmats,
-            v_means2d=v_means2d,
-            radii=radii,
-            width=width,
-            height=height,
-        )
-    raise ValueError(
-        "GSPLAT_GRAD_K_IMPL must be one of: reference, direct, visible_single_camera"
-    )
-
-
 class _FullyFusedProjection(torch.autograd.Function):
     """Projects Gaussians to 2D."""
 
@@ -1148,7 +953,7 @@ class _FullyFusedProjection(torch.autograd.Function):
         camera_model_type = ctx.camera_model_type
         if v_compensations is not None:
             v_compensations = v_compensations.contiguous()
-        v_means, v_covars, v_quats, v_scales, v_viewmats = _make_lazy_cuda_func(
+        v_means, v_covars, v_quats, v_scales, v_viewmats, v_Ks = _make_lazy_cuda_func(
             "fully_fused_projection_bwd"
         )(
             means,
@@ -1169,6 +974,7 @@ class _FullyFusedProjection(torch.autograd.Function):
             v_conics.contiguous(),
             v_compensations,
             ctx.needs_input_grad[4],  # viewmats_requires_grad
+            ctx.needs_input_grad[5],  # Ks_requires_grad
         )
         if not ctx.needs_input_grad[0]:
             v_means = None
@@ -1181,24 +987,14 @@ class _FullyFusedProjection(torch.autograd.Function):
         if not ctx.needs_input_grad[4]:
             v_viewmats = None
         if not ctx.needs_input_grad[5]:
-            grad_K = None
-        # compute the gradient with respect to K.
-        else:
-            grad_K = _grad_K_from_env(
-                means=means,
-                viewmats=viewmats,
-                v_means2d=v_means2d,
-                radii=radii,
-                width=width,
-                height=height,
-            )
+            v_Ks = None
         return (
             v_means,
             v_covars,
             v_quats,
             v_scales,
             v_viewmats,
-            grad_K,
+            v_Ks,
             None,
             None,
             None,
@@ -1451,7 +1247,7 @@ class _FullyFusedProjectionPacked(torch.autograd.Function):
 
         if v_compensations is not None:
             v_compensations = v_compensations.contiguous()
-        v_means, v_covars, v_quats, v_scales, v_viewmats = _make_lazy_cuda_func(
+        v_means, v_covars, v_quats, v_scales, v_viewmats, v_Ks = _make_lazy_cuda_func(
             "fully_fused_projection_packed_bwd"
         )(
             means,
@@ -1473,6 +1269,7 @@ class _FullyFusedProjectionPacked(torch.autograd.Function):
             v_conics.contiguous(),
             v_compensations,
             ctx.needs_input_grad[4],  # viewmats_requires_grad
+            ctx.needs_input_grad[5],  # Ks_requires_grad
             sparse_grad,
         )
 
@@ -1523,17 +1320,7 @@ class _FullyFusedProjectionPacked(torch.autograd.Function):
         if not ctx.needs_input_grad[4]:
             v_viewmats = None
         if not ctx.needs_input_grad[5]:
-            grad_K = None
-        else:
-            grad_K = _grad_K_packed_direct(
-                means=means,
-                viewmats=viewmats,
-                camera_ids=camera_ids,
-                gaussian_ids=gaussian_ids,
-                v_means2d=v_means2d,
-                width=width,
-                height=height,
-            )
+            v_Ks = None
 
         return (
             v_means,
@@ -1541,7 +1328,7 @@ class _FullyFusedProjectionPacked(torch.autograd.Function):
             v_quats,
             v_scales,
             v_viewmats,
-            grad_K,
+            v_Ks,
             None,
             None,
             None,

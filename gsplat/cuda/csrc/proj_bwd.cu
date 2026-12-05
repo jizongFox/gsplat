@@ -58,6 +58,8 @@ __global__ void proj_bwd_kernel(
     const mat3<OpT> covar = glm::make_mat3(covars);
     const vec2<OpT> v_mean2d = glm::make_vec2(v_means2d);
     const mat2<OpT> v_covar2d = glm::make_mat2(v_covars2d);
+    // proj() does not return a gradient for Ks
+    OpT v_fx = 0.f, v_fy = 0.f, v_cx = 0.f, v_cy = 0.f;
 
     switch (camera_model) {
         case CameraModelType::PINHOLE: // perspective projection
@@ -73,7 +75,11 @@ __global__ void proj_bwd_kernel(
                 glm::transpose(v_covar2d),
                 v_mean2d,
                 v_mean,
-                v_covar
+                v_covar,
+                v_fx,
+                v_fy,
+                v_cx,
+                v_cy
             );
             break;
         case CameraModelType::ORTHO: // orthographic projection
@@ -89,7 +95,11 @@ __global__ void proj_bwd_kernel(
                 glm::transpose(v_covar2d),
                 v_mean2d,
                 v_mean,
-                v_covar
+                v_covar,
+                v_fx,
+                v_fy,
+                v_cx,
+                v_cy
             );
             break;
         case CameraModelType::FISHEYE: // fisheye projection
@@ -105,7 +115,11 @@ __global__ void proj_bwd_kernel(
                 glm::transpose(v_covar2d),
                 v_mean2d,
                 v_mean,
-                v_covar
+                v_covar,
+                v_fx,
+                v_fy,
+                v_cx,
+                v_cy
             );
             break;
     }

@@ -48,8 +48,9 @@ __global__ void fully_fused_projection_bwd_kernel(
     T *__restrict__ v_means,   // [N, 3]
     T *__restrict__ v_covars,  // [N, 6] optional
     T *__restrict__ v_quats,   // [N, 4] optional
-    T *__restrict__ v_scales,  // [N, 3] optional
-    T *__restrict__ v_viewmats // [C, 4, 4] optional
+    T *__restrict__ v_scales,   // [N, 3] optional
+    T *__restrict__ v_viewmats, // [C, 4, 4] optional
+    T *__restrict__ v_Ks        // [C, 3, 3] optional
 ) {
     // parallelize over C * N.
     uint32_t idx = cg::this_grid().thread_rank();
@@ -131,6 +132,7 @@ __global__ void fully_fused_projection_bwd_kernel(
     T fx = Ks[0], cx = Ks[2], fy = Ks[4], cy = Ks[5];
     mat3<T> v_covar_c(0.f);
     vec3<T> v_mean_c(0.f);
+    T v_fx = 0.f, v_fy = 0.f, v_cx = 0.f, v_cy = 0.f;
 
     switch (camera_model) {
         case CameraModelType::PINHOLE: // perspective projection
@@ -146,7 +148,11 @@ __global__ void fully_fused_projection_bwd_kernel(
                 v_covar2d,
                 glm::make_vec2(v_means2d),
                 v_mean_c,
-                v_covar_c
+                v_covar_c,
+                v_fx,
+                v_fy,
+                v_cx,
+                v_cy
             );
             break;
         case CameraModelType::ORTHO: // orthographic projection
@@ -162,7 +168,11 @@ __global__ void fully_fused_projection_bwd_kernel(
                 v_covar2d,
                 glm::make_vec2(v_means2d),
                 v_mean_c,
-                v_covar_c
+                v_covar_c,
+                v_fx,
+                v_fy,
+                v_cx,
+                v_cy
             );
             break;
         case CameraModelType::FISHEYE: // fisheye projection
@@ -178,7 +188,11 @@ __global__ void fully_fused_projection_bwd_kernel(
                 v_covar2d,
                 glm::make_vec2(v_means2d),
                 v_mean_c,
-                v_covar_c
+                v_covar_c,
+                v_fx,
+                v_fy,
+                v_cx,
+                v_cy
             );
             break;
     }
@@ -244,25 +258,41 @@ __global__ void fully_fused_projection_bwd_kernel(
             gpuAtomicAdd(v_scales + 2, v_scale[2]);
         }
     }
-    if (v_viewmats != nullptr) {
+    if (v_viewmats != nullptr || v_Ks != nullptr) {
         auto warp_group_c = cg::labeled_partition(warp, cid);
-        warpSum(v_R, warp_group_c);
-        warpSum(v_t, warp_group_c);
-        if (warp_group_c.thread_rank() == 0) {
-            v_viewmats += cid * 16;
-            GSPLAT_PRAGMA_UNROLL
-            for (uint32_t i = 0; i < 3; i++) { // rows
+        if (v_viewmats != nullptr) {
+            warpSum(v_R, warp_group_c);
+            warpSum(v_t, warp_group_c);
+            if (warp_group_c.thread_rank() == 0) {
+                v_viewmats += cid * 16;
                 GSPLAT_PRAGMA_UNROLL
-                for (uint32_t j = 0; j < 3; j++) { // cols
-                    gpuAtomicAdd(v_viewmats + i * 4 + j, v_R[j][i]);
+                for (uint32_t i = 0; i < 3; i++) { // rows
+                    GSPLAT_PRAGMA_UNROLL
+                    for (uint32_t j = 0; j < 3; j++) { // cols
+                        gpuAtomicAdd(v_viewmats + i * 4 + j, v_R[j][i]);
+                    }
+                    gpuAtomicAdd(v_viewmats + i * 4 + 3, v_t[i]);
                 }
-                gpuAtomicAdd(v_viewmats + i * 4 + 3, v_t[i]);
+            }
+        }
+        if (v_Ks != nullptr) {
+            warpSum(v_fx, warp_group_c);
+            warpSum(v_fy, warp_group_c);
+            warpSum(v_cx, warp_group_c);
+            warpSum(v_cy, warp_group_c);
+            if (warp_group_c.thread_rank() == 0) {
+                v_Ks += cid * 9;
+                gpuAtomicAdd(v_Ks, v_fx);
+                gpuAtomicAdd(v_Ks + 2, v_cx);
+                gpuAtomicAdd(v_Ks + 4, v_fy);
+                gpuAtomicAdd(v_Ks + 5, v_cy);
             }
         }
     }
 }
 
 std::tuple<
+    torch::Tensor,
     torch::Tensor,
     torch::Tensor,
     torch::Tensor,
@@ -289,7 +319,8 @@ fully_fused_projection_bwd_tensor(
     const torch::Tensor &v_depths,                      // [C, N]
     const torch::Tensor &v_conics,                      // [C, N, 3]
     const at::optional<torch::Tensor> &v_compensations, // [C, N] optional
-    const bool viewmats_requires_grad
+    const bool viewmats_requires_grad,
+    const bool Ks_requires_grad
 ) {
     GSPLAT_DEVICE_GUARD(means);
     GSPLAT_CHECK_INPUT(means);
@@ -327,9 +358,12 @@ fully_fused_projection_bwd_tensor(
         v_quats = torch::zeros_like(quats.value());
         v_scales = torch::zeros_like(scales.value());
     }
-    torch::Tensor v_viewmats;
+    torch::Tensor v_viewmats, v_Ks;
     if (viewmats_requires_grad) {
         v_viewmats = torch::zeros_like(viewmats);
+    }
+    if (Ks_requires_grad) {
+        v_Ks = torch::zeros_like(Ks);
     }
     if (C && N) {
         fully_fused_projection_bwd_kernel<float>
@@ -364,10 +398,13 @@ fully_fused_projection_bwd_tensor(
                 covars.has_value() ? v_covars.data_ptr<float>() : nullptr,
                 covars.has_value() ? nullptr : v_quats.data_ptr<float>(),
                 covars.has_value() ? nullptr : v_scales.data_ptr<float>(),
-                viewmats_requires_grad ? v_viewmats.data_ptr<float>() : nullptr
+                viewmats_requires_grad ? v_viewmats.data_ptr<float>() : nullptr,
+                Ks_requires_grad ? v_Ks.data_ptr<float>() : nullptr
             );
     }
-    return std::make_tuple(v_means, v_covars, v_quats, v_scales, v_viewmats);
+    return std::make_tuple(
+        v_means, v_covars, v_quats, v_scales, v_viewmats, v_Ks
+    );
 }
 
 } // namespace gsplat
