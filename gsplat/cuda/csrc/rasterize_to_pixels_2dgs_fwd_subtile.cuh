@@ -210,7 +210,7 @@ inline __device__ uint32_t subtile_mask_2dgs(
 // surfels, 1280x720 and 3840x2160).
 } // namespace subtile_fwd_2dgs
 
-template <uint32_t COLOR_DIM, typename S>
+template <uint32_t COLOR_DIM, typename S, bool INTERSECTION>
 __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
     rasterize_to_pixels_fwd_2dgs_subtile_kernel(
         const uint32_t C,
@@ -228,7 +228,7 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
         const uint32_t tile_height,
         const int32_t *__restrict__ tile_offsets,
         const int32_t *__restrict__ flatten_ids,
-        const SurfelDepth depth_cfg,
+        const bool composite,
         S *__restrict__ render_colors,
         S *__restrict__ render_alphas,
         S *__restrict__ render_normals,
@@ -361,9 +361,10 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
                 continue;
             }
             S z_hit = 0.f;
-            if (depth_cfg.intersection &&
-                !surfel_hit_depth<S>(s, M_w_batch[t], weight_3d, z_hit)) {
-                continue;
+            if constexpr (INTERSECTION) {
+                if (!surfel_hit_depth<S>(s, M_w_batch[t], weight_3d, z_hit)) {
+                    continue;
+                }
             }
             const S next_T = surfel_next_T(T, alpha);
             if (next_T <= TRANSMITTANCE_THRESHOLD) { // this pixel is done: exclusive
@@ -371,10 +372,10 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
                 break;
             }
             const int32_t g = id_batch[t];
-            surfel_blend<COLOR_DIM, S>(
+            surfel_blend<COLOR_DIM, S, INTERSECTION>(
                 alpha, T, colors + g * COLOR_DIM, normals + g * 3, pix_out,
                 normal_out, render_distort != nullptr, distort, accum_vis_depth,
-                median_depth, median_idx, batch_start + t, depth_cfg, z_hit
+                median_depth, median_idx, batch_start + t, composite, z_hit
             );
             cur_idx = batch_start + t;
             T = next_T;
@@ -420,7 +421,8 @@ void launch_rasterize_to_pixels_fwd_2dgs_subtile(
     const uint32_t tile_size,
     const torch::Tensor &tile_offsets, // [C, tile_height, tile_width]
     const torch::Tensor &flatten_ids,  // [n_isects]
-    const SurfelDepth depth_cfg,
+    const bool intersection, // kernel instantiation (raster_alpha_2dgs.cuh)
+    const bool composite,
     torch::Tensor &renders,
     torch::Tensor &alphas,
     torch::Tensor &render_normals,
@@ -440,8 +442,11 @@ void launch_rasterize_to_pixels_fwd_2dgs_subtile(
     const uint32_t tile_height = tile_offsets.size(1);
     const uint32_t tile_width = tile_offsets.size(2);
     const dim3 blocks = {C, tile_height, tile_width};
-    rasterize_to_pixels_fwd_2dgs_subtile_kernel<CDIM, float>
-        <<<blocks, subtile_fwd_2dgs::THREADS, 0, stream>>>(
+    const auto kernel =
+        intersection
+            ? rasterize_to_pixels_fwd_2dgs_subtile_kernel<CDIM, float, true>
+            : rasterize_to_pixels_fwd_2dgs_subtile_kernel<CDIM, float, false>;
+    kernel<<<blocks, subtile_fwd_2dgs::THREADS, 0, stream>>>(
             C,
             flatten_ids.size(0),
             reinterpret_cast<vec2<float> *>(means2d.data_ptr<float>()),
@@ -458,7 +463,7 @@ void launch_rasterize_to_pixels_fwd_2dgs_subtile(
             tile_height,
             tile_offsets.data_ptr<int32_t>(),
             flatten_ids.data_ptr<int32_t>(),
-            depth_cfg,
+            composite,
             renders.data_ptr<float>(),
             alphas.data_ptr<float>(),
             render_normals.data_ptr<float>(),

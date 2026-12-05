@@ -59,18 +59,16 @@ template <typename S> inline __device__ S surfel_next_T(const S T, const S alpha
 }
 
 // Which depth the 2DGS rasterizer blends (rasterize_to_pixels_2dgs's
-// depth_source and depth_channel), shared by the forward and backward kernels.
-struct SurfelDepth {
-    // colour channel holding the surfel centre's camera Z: the distortion
-    // always reads it, and so does the median in the centre mode
-    uint32_t channel;
-    // the median takes the ray-splat hit depth, and surfels without a usable
-    // hit depth (surfel_hit_depth) are skipped
-    bool intersection;
-    // the hit depth replaces `channel` in the composited colours
-    // (intersection only, and only when the colours carry a depth channel)
-    bool composite;
-};
+// depth_source) is the template parameter INTERSECTION of the forward and
+// backward kernels, so that the default centre mode compiles without the
+// intersection code: a runtime flag or channel index in the per-surfel loops
+// costs instructions, registers and, from 32 channels, stack memory.
+// The last colour channel, COLOR_DIM - 1, holds the surfel centre's camera Z
+// (rasterize_to_pixels_2dgs moves the depth there): the distortion always
+// reads it, and so does the median in the centre mode. With INTERSECTION the
+// median takes the hit depth (surfel_hit_depth), surfels without a usable one
+// are skipped, and with `composite` the hit depth replaces the last channel in
+// the composited colours.
 
 // Camera Z the intersection mode blends. Where the intersection weight gave
 // alpha (weight_3d), the ray-splat hit: row M_w of the ray transform maps the
@@ -93,8 +91,8 @@ inline __device__ bool surfel_hit_depth(
 // weight appears in both the colour and the distortion sums, and leaving it
 // to the compiler lets it fuse one and reuse the other differently per
 // kernel. The kernels sharing this step therefore agree bit for bit.
-// z_hit is read in the intersection mode only.
-template <uint32_t COLOR_DIM, typename S>
+// composite and z_hit are read in the intersection mode only.
+template <uint32_t COLOR_DIM, typename S, bool INTERSECTION>
 inline __device__ void surfel_blend(
     const S alpha,
     const S T,
@@ -108,13 +106,14 @@ inline __device__ void surfel_blend(
     S &median_depth,
     uint32_t &median_idx,
     const uint32_t isect_idx,
-    const SurfelDepth depth_cfg,
+    const bool composite,
     const S z_hit
 ) {
     const S vis = __fmul_rn(T, alpha);
 #pragma unroll
     for (uint32_t k = 0; k < COLOR_DIM; ++k) {
-        const S ck = (depth_cfg.composite && k == depth_cfg.channel) ? z_hit : c[k];
+        const S ck =
+            (INTERSECTION && k == COLOR_DIM - 1 && composite) ? z_hit : c[k];
         pix_out[k] = __fmaf_rn(vis, ck, pix_out[k]);
     }
 #pragma unroll
@@ -123,7 +122,7 @@ inline __device__ void surfel_blend(
     }
     // the distortion is defined on the centre depths: their order along the
     // ray is the sort order, which hit depths need not follow
-    const S depth = c[depth_cfg.channel];
+    const S depth = c[COLOR_DIM - 1];
     if (with_distort) {
         // nerfacc: loss_bi_0 = weights * t_mids * exclusive_sum(weights),
         // loss_bi_1 = weights * exclusive_sum(weights * t_mids)
@@ -135,7 +134,7 @@ inline __device__ void surfel_blend(
     }
     // median depth: the surfel that brings the accumulated opacity over 0.5
     if (T > 0.5f) {
-        median_depth = depth_cfg.intersection ? z_hit : depth;
+        median_depth = INTERSECTION ? z_hit : depth;
         median_idx = isect_idx;
     }
 }

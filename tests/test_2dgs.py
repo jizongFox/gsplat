@@ -1620,6 +1620,81 @@ def test_rasterize_to_pixels_2dgs_intersection_distortion_uses_center_depth(dist
     torch.testing.assert_close(rt_i, rt_c, rtol=1e-4, atol=1e-5)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("depth_source", ["center", "intersection"])
+@pytest.mark.parametrize("channels", [4, 6])
+def test_rasterize_to_pixels_2dgs_depth_channel_anywhere(depth_source, channels):
+    """The kernels read the centre depth from the last channel, so
+    rasterize_to_pixels_2dgs moves a depth_channel elsewhere there and back
+    (6 channels are also padded to 8). The outputs and gradients follow the
+    channel order of the inputs."""
+    from gsplat.cuda._wrapper import (
+        fully_fused_projection_2dgs,
+        isect_offset_encode,
+        isect_tiles,
+        rasterize_to_pixels_2dgs,
+    )
+
+    torch.manual_seed(0)
+    N, width, height = 64, 96, 64
+    means = torch.rand(N, 3, device=device) * 2 - 1
+    means[:, 2] = means[:, 2] + 4
+    quats = torch.randn(N, 4, device=device) * 0.15
+    quats[:, 0] = 1.0
+    scales = torch.rand(N, 3, device=device) * 0.4 + 0.2
+    viewmats = torch.eye(4, device=device)[None].repeat(2, 1, 1)
+    viewmats[1, 0, 3] = 0.2
+    Ks = torch.tensor(
+        [[80.0, 0.0, 41.0], [0.0, 80.0, 35.0], [0.0, 0.0, 1.0]], device=device
+    )[None].repeat(2, 1, 1)
+    radii, means2d, depths, rt, normals = fully_fused_projection_2dgs(
+        means, quats, scales, viewmats, Ks, width, height
+    )
+    tw, th = math.ceil(width / 16), math.ceil(height / 16)
+    _, isect_ids, flatten_ids = isect_tiles(means2d, radii, depths, 16, tw, th)
+    offsets = isect_offset_encode(isect_ids, 2, tw, th)
+    # the same features and backgrounds with the depth last and at channel 1
+    feats = torch.rand(2, N, channels - 1, device=device)
+    colors_last = torch.cat((feats, depths[..., None]), dim=-1).detach()
+    bg_last = torch.rand((2, channels), device=device)
+    order = [0, channels - 1, *range(1, channels - 1)]  # depth to channel 1
+
+    def run(colors, backgrounds, depth_channel):
+        leaves = [t.detach().clone().requires_grad_() for t in (means2d, rt, colors)]
+        outs = rasterize_to_pixels_2dgs(
+            leaves[0],
+            leaves[1],
+            leaves[2],
+            torch.full((2, N), 0.6, device=device),
+            normals.detach(),
+            torch.zeros_like(means2d),
+            width,
+            height,
+            16,
+            offsets,
+            flatten_ids,
+            backgrounds=backgrounds,
+            distloss=True,
+            depth_source=depth_source,
+            depth_channel=depth_channel,
+        )
+        g = torch.Generator(device=device).manual_seed(1)
+        weights = [torch.rand(o.shape, generator=g, device=device) for o in outs]
+        if depth_channel != -1:  # the same colour loss in both channel orders
+            weights[0] = weights[0][..., order]
+        loss = sum((o * w).sum() for o, w in zip(outs, weights))
+        return [o.detach() for o in outs], torch.autograd.grad(loss, leaves)
+
+    outs_last, grads_last = run(colors_last, bg_last, -1)
+    outs_1, grads_1 = run(colors_last[..., order], bg_last[..., order], 1)
+    torch.testing.assert_close(outs_1[0], outs_last[0][..., order])
+    for a, b in zip(outs_1[1:], outs_last[1:]):
+        torch.testing.assert_close(a, b)
+    torch.testing.assert_close(grads_1[2], grads_last[2][..., order])
+    for a, b in zip(grads_1[:2], grads_last[:2]):
+        torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-5 * float(b.abs().max()))
+
+
 if __name__ == "__main__":
     test_projection_2dgs(test_data())
     test_rasterize_to_pixels_2dgs(test_data())

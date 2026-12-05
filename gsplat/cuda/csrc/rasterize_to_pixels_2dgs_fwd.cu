@@ -18,7 +18,7 @@ namespace cg = cooperative_groups;
  /**
   *
   */
-template <uint32_t COLOR_DIM, typename S>
+template <uint32_t COLOR_DIM, typename S, bool INTERSECTION>
 __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
     const uint32_t C,    // number of cameras
     const uint32_t N,    // number of gaussians
@@ -40,7 +40,7 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
     const int32_t *__restrict__ tile_offsets, // [C, tile_height, tile_width]    // Intersection offsets outputs from `isect_offset_encode()`, this is the result of a prefix sum, and
                                                                                  // gives the interval that our gaussians are gonna use.
     const int32_t *__restrict__ flatten_ids,  // [n_isects]                      // The global flatten indices in [C * N] or [nnz] from  `isect_tiles()`.
-    const SurfelDepth depth_cfg,              // which depth is blended (raster_alpha_2dgs.cuh)
+    const bool composite,                     // INTERSECTION: the hit depth replaces the last channel (raster_alpha_2dgs.cuh)
     
     // outputs
     S *__restrict__ render_colors,  // [C, image_height, image_width, COLOR_DIM]
@@ -285,9 +285,10 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
             }
             // the depth the intersection mode blends (surfel_hit_depth)
             S z_hit = 0.f;
-            if (depth_cfg.intersection &&
-                !surfel_hit_depth<S>(s, M_w_batch[t], weight_3d, z_hit)) {
-                continue;
+            if constexpr (INTERSECTION) {
+                if (!surfel_hit_depth<S>(s, M_w_batch[t], weight_3d, z_hit)) {
+                    continue;
+                }
             }
 
             const S next_T = surfel_next_T(T, alpha);
@@ -298,10 +299,10 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
 
             // volumetric rendering: colours, normals, distortion, median depth
             const int32_t g = id_batch[t];
-            surfel_blend<COLOR_DIM, S>(
+            surfel_blend<COLOR_DIM, S, INTERSECTION>(
                 alpha, T, colors + g * COLOR_DIM, normals + g * 3, pix_out,
                 normal_out, render_distort != nullptr, distort, accum_vis_depth,
-                median_depth, median_idx, batch_start + t, depth_cfg, z_hit
+                median_depth, median_idx, batch_start + t, composite, z_hit
             );
             cur_idx = batch_start + t;
 
@@ -368,8 +369,10 @@ call_kernel_with_dim(
     const torch::Tensor &tile_offsets, // [C, tile_height, tile_width]
     const torch::Tensor &flatten_ids,  // [n_isects]
     const bool subtile,
-    // depth (SurfelDepth)
-    const SurfelDepth depth_cfg,
+    // depth (raster_alpha_2dgs.cuh): the last channel of colors is the centre
+    // depth; intersection selects the kernel instantiation
+    const bool intersection,
+    const bool composite,
     const bool keep_center_depth
 ) {
     GSPLAT_DEVICE_GUARD(means2d);
@@ -453,7 +456,8 @@ call_kernel_with_dim(
             tile_size,
             tile_offsets,
             flatten_ids,
-            depth_cfg,
+            intersection,
+            composite,
             renders,
             alphas,
             render_normals,
@@ -483,10 +487,11 @@ call_kernel_with_dim(
     // TODO: an optimization can be done by passing the actual number of
     // channels into the kernel functions and avoid necessary global memory
     // writes. This requires moving the channel padding from python to C side.
+    const auto kernel =
+        intersection ? rasterize_to_pixels_fwd_2dgs_kernel<CDIM, float, true>
+                     : rasterize_to_pixels_fwd_2dgs_kernel<CDIM, float, false>;
     if (cudaFuncSetAttribute(
-            rasterize_to_pixels_fwd_2dgs_kernel<CDIM, float>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            shared_mem
+            kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared_mem
         ) != cudaSuccess) {
         AT_ERROR(
             "Failed to set maximum shared memory size (requested ",
@@ -494,8 +499,7 @@ call_kernel_with_dim(
             " bytes), try lowering tile_size."
         );
     }
-    rasterize_to_pixels_fwd_2dgs_kernel<CDIM, float>
-        <<<blocks, threads, shared_mem, stream>>>(
+    kernel<<<blocks, threads, shared_mem, stream>>>(
             C,
             N,
             n_isects,
@@ -515,7 +519,7 @@ call_kernel_with_dim(
             tile_height,
             tile_offsets.data_ptr<int32_t>(),
             flatten_ids.data_ptr<int32_t>(),
-            depth_cfg,
+            composite,
             renders.data_ptr<float>(),
             alphas.data_ptr<float>(),
             render_normals.data_ptr<float>(),
@@ -564,29 +568,17 @@ rasterize_to_pixels_fwd_2dgs_tensor(
     const torch::Tensor &tile_offsets, // [C, tile_height, tile_width]
     const torch::Tensor &flatten_ids,  // [n_isects]
     const bool subtile,
-    // depth
-    const uint32_t depth_channel,     // channel of colors with the centre depth
+    // depth (raster_alpha_2dgs.cuh); the last channel of colors is the centre depth
     const bool intersection_depth,    // median (and composite) take the hit depth
-    const bool composite_depth,       // the hit depth replaces depth_channel
+    const bool composite_depth,       // the hit depth replaces the last channel
     const bool keep_center_depth      // also return sum(T_i alpha_i z_center_i)
 ) {
     GSPLAT_CHECK_INPUT(colors);
     uint32_t channels = colors.size(-1);
     TORCH_CHECK(
-        depth_channel < channels,
-        "depth_channel ",
-        depth_channel,
-        " is out of range for ",
-        channels,
-        " channels"
-    );
-    TORCH_CHECK(
         intersection_depth || !composite_depth,
         "composite_depth needs intersection_depth"
     );
-    const SurfelDepth depth_cfg = {
-        depth_channel, intersection_depth, composite_depth
-    };
 
 #define __GS__CALL_(N)                                                         \
     case N:                                                                    \
@@ -604,7 +596,8 @@ rasterize_to_pixels_fwd_2dgs_tensor(
             tile_offsets,                                                      \
             flatten_ids,                                                       \
             subtile,                                                           \
-            depth_cfg,                                                         \
+            intersection_depth,                                                \
+            composite_depth,                                                   \
             keep_center_depth                                                  \
         );
     // TODO: an optimization can be done by passing the actual number of

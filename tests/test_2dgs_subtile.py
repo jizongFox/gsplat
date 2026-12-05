@@ -63,7 +63,6 @@ def _raw(
         offsets,
         ids,
         forward == "subtile",
-        colors.shape[-1] - 1,
         depth_source == "intersection",
         composite_depth,
         keep_center_depth,

@@ -399,9 +399,9 @@ rasterize_to_pixels_fwd_2dgs_tensor(
     const torch::Tensor &tile_offsets, // [C, tile_height, tile_width]
     const torch::Tensor &flatten_ids,   // [n_isects]
     const bool subtile,
-    // depth: centre-depth channel, hit depth for the median (and composited in
-    // that channel), and whether to also return sum(T_i alpha_i z_center_i)
-    const uint32_t depth_channel,
+    // depth: the last channel of colors is the centre depth; hit depth for the
+    // median (and composited in that channel), and whether to also return
+    // sum(T_i alpha_i z_center_i)
     const bool intersection_depth,
     const bool composite_depth,
     const bool keep_center_depth
@@ -446,7 +446,6 @@ rasterize_to_pixels_bwd_2dgs_tensor(
     // options
     bool absgrad,
     // depth, as passed to the forward
-    const uint32_t depth_channel,
     const bool intersection_depth,
     const bool composite_depth,
     const torch::Tensor &render_center_depth // [C, image_height, image_width, 1] or [0, ...]

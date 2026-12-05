@@ -2443,7 +2443,7 @@ def rasterize_to_pixels_2dgs(
     if channels > 512 or channels == 0:
         # TODO: maybe worth to support zero channels?
         raise ValueError(f"Unsupported number of color channels: {channels}")
-    # the depth channel among the real channels, fixed before the padding
+    # the depth channel among the real channels
     if depth_channel is None:
         center_channel = channels - 1
     else:
@@ -2454,21 +2454,31 @@ def rasterize_to_pixels_2dgs(
         center_channel = depth_channel % channels
     intersection = depth_source == "intersection"
     composite_depth = intersection and depth_channel is not None
+    # The kernels read the centre depth from the last channel, a compile-time
+    # index (raster_alpha_2dgs.cuh): move it there when it is not.
+    if center_channel != channels - 1:
+        order = [k for k in range(channels) if k != center_channel]
+        order.append(center_channel)
+        colors = colors[..., order]
+        if backgrounds is not None:
+            backgrounds = backgrounds[..., order]
     if channels not in (1, 2, 3, 4, 8, 16, 32, 64, 128, 256, 512):
         padded_channels = (1 << (channels - 1).bit_length()) - channels
-        # zero padding: the backward multiplies it by its zero gradients, and
-        # uninitialised memory holding NaN would make every gradient NaN
+        # Pad in front, so that the depth stays last and the real channels
+        # contiguous. Zero padding: the backward multiplies it by its zero
+        # gradients, and uninitialised memory holding NaN would make every
+        # gradient NaN.
         colors = torch.cat(
-            [colors, torch.zeros(*colors.shape[:-1], padded_channels, device=device)],
+            [torch.zeros(*colors.shape[:-1], padded_channels, device=device), colors],
             dim=-1,
         )
         if backgrounds is not None:
             backgrounds = torch.cat(
                 [
-                    backgrounds,
                     torch.zeros(
                         *backgrounds.shape[:-1], padded_channels, device=device
                     ),
+                    backgrounds,
                 ],
                 dim=-1,
             )
@@ -2505,13 +2515,22 @@ def rasterize_to_pixels_2dgs(
         absgrad,
         distloss,
         forward == "subtile",
-        center_channel,
         intersection,
         composite_depth,
     )
 
     if padded_channels > 0:
-        render_colors = render_colors[..., :-padded_channels]
+        render_colors = render_colors[..., padded_channels:]
+    if center_channel != channels - 1:
+        # the depth back to its channel
+        render_colors = torch.cat(
+            [
+                render_colors[..., :center_channel],
+                render_colors[..., -1:],
+                render_colors[..., center_channel:-1],
+            ],
+            dim=-1,
+        )
 
     return render_colors, render_alphas, render_normals, render_distort, render_median
 
@@ -2615,7 +2634,6 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
         absgrad: bool,
         distloss: bool,
         subtile: bool,
-        depth_channel: int,
         intersection: bool,
         composite_depth: bool,
     ) -> Tuple[Tensor, Tensor]:
@@ -2642,7 +2660,6 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
             isect_offsets,
             flatten_ids,
             subtile,
-            depth_channel,
             intersection,
             composite_depth,
             # the depth channel then holds hit depths; the distortion backward
@@ -2671,7 +2688,6 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
         ctx.tile_size = tile_size
         ctx.absgrad = absgrad
         ctx.distloss = distloss
-        ctx.depth_channel = depth_channel
         ctx.intersection = intersection
         ctx.composite_depth = composite_depth
 
@@ -2746,7 +2762,6 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
             v_render_distort.contiguous(),
             v_render_median.contiguous(),
             absgrad,
-            ctx.depth_channel,
             ctx.intersection,
             ctx.composite_depth,
             render_center_depth,
@@ -2769,7 +2784,6 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
             v_normals,
             v_densify,
             v_backgrounds,
-            None,
             None,
             None,
             None,
