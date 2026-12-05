@@ -1,4 +1,5 @@
 #include "bindings.h"
+#include "raster_alpha.cuh"
 #include "types.cuh"
 #include <cooperative_groups.h>
 #include <cub/cub.cuh>
@@ -140,14 +141,14 @@ __global__ void rasterize_to_indices_in_range_kernel(
             const T sigma = 0.5f * (conic.x * delta.x * delta.x +
                                     conic.z * delta.y * delta.y) +
                             conic.y * delta.x * delta.y;
-            T alpha = min(0.999f, opac * __expf(-sigma));
+            T alpha = min(MAX_ALPHA, opac * __expf(-sigma));
 
-            if (sigma < 0.f || alpha < 1.f / 255.f) {
+            if (sigma < 0.f || alpha < ALPHA_THRESHOLD) {
                 continue;
             }
 
             next_trans = trans * (1.0f - alpha);
-            if (next_trans <= 1e-4) { // this pixel is done: exclusive
+            if (next_trans <= TRANSMITTANCE_THRESHOLD) { // this pixel is done: exclusive
                 done = true;
                 break;
             }

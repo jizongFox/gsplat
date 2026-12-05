@@ -2,6 +2,7 @@
 #include "helpers.cuh"
 #include "types.cuh"
 #include "2dgs.cuh"
+#include "raster_alpha.cuh"
 #include <cooperative_groups.h>
 #include <cub/cub.cuh>
 #include <cuda_runtime.h>
@@ -333,10 +334,10 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                 // visibility and alpha
                 const S sigma = 0.5f * gauss_weight;
                 vis = __expf(-sigma);
-                alpha = min(0.999f, opac * vis);  // clipped alpha
+                alpha = min(MAX_ALPHA, opac * vis);  // clipped alpha
 
                 // gaussian throw out
-                if (sigma < 0.f || alpha < 1.f / 255.f) {
+                if (sigma < 0.f || alpha < ALPHA_THRESHOLD) {
                     valid = false;
                 }
             }
@@ -469,7 +470,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                  * 2DGS backward pass: compute gradients of d_out / d_G_i and d_G_i w.r.t geometry parameters
                  * ==================================================
                  */
-                if (opac * vis <= 0.999f) {
+                if (opac * vis <= MAX_ALPHA) {
                     S v_depth = 0.f;
                     // d(a_i * G_i) / d(G_i) = a_i
                     const S v_G = opac * v_alpha;

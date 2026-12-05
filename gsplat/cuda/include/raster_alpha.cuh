@@ -5,10 +5,10 @@
 
 namespace gsplat {
 
-// Per-pixel blending rules of the 3DGS pixel rasterizer, shared by the forward
-// kernels in rasterize_to_pixels_fwd.cu (default and subtile). The backward in
-// rasterize_to_pixels_bwd.cu repeats them and must stay in step: it recomputes
-// alpha from the forward's last_ids and final T.
+// Per-pixel blending rules of the 3DGS and 2DGS rasterizers. The forward,
+// backward and rasterize_to_indices_in_range kernels all read these constants,
+// so they make the same per-pixel decisions; the backward recomputes alpha
+// from the forward's last_ids and final T.
 
 // alpha is clamped to MAX_ALPHA
 constexpr float MAX_ALPHA = 0.999f;
@@ -16,9 +16,11 @@ constexpr float MAX_ALPHA = 0.999f;
 // subtile_fwd::subtile_mask tests opacity * ALPHA_THRESHOLD_INV >= 1
 constexpr float ALPHA_THRESHOLD_INV = 255.f;
 constexpr float ALPHA_THRESHOLD = 1.f / ALPHA_THRESHOLD_INV;
-// a pixel is done before the Gaussian that would bring T to or below this;
-// a double, so `next_T <= TRANSMITTANCE_THRESHOLD` compares in double as before
-constexpr double TRANSMITTANCE_THRESHOLD = 1e-4;
+// a pixel is done before the Gaussian that would bring T to or below this.
+// A float: no float lies strictly between float(1e-4) < 1e-4 and the next
+// float, so `next_T <= TRANSMITTANCE_THRESHOLD` decides exactly as the
+// comparison with the double 1e-4 did, without double-precision instructions.
+constexpr float TRANSMITTANCE_THRESHOLD = 1e-4f;
 
 // Alpha of a Gaussian (conic; mean and opacity in xy_opac) at the pixel centre
 // (px, py), clamped to MAX_ALPHA. Returns false where the Gaussian is skipped:

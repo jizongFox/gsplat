@@ -1,5 +1,6 @@
 #include "bindings.h"
 #include "helpers.cuh"
+#include "raster_alpha.cuh"
 #include "types.cuh"
 #include "warp_reduce_scatter.cuh"
 #include <cooperative_groups.h>
@@ -223,8 +224,8 @@ __global__ void rasterize_to_pixels_bwd_kernel(
                                   conic.z * delta.y * delta.y) +
                           conic.y * delta.x * delta.y;
                 vis = __expf(-sigma);
-                alpha = min(0.999f, opac * vis);
-                if (sigma < 0.f || alpha < 1.f / 255.f) {
+                alpha = min(MAX_ALPHA, opac * vis);
+                if (sigma < 0.f || alpha < ALPHA_THRESHOLD) {
                     valid = false;
                 }
                 // Narrow-channel pixels stay converged through the recurrence.
@@ -273,7 +274,7 @@ __global__ void rasterize_to_pixels_bwd_kernel(
                     v_alpha += -T_final * ra * accum;
                 }
 
-                const bool differentiable = valid && opac * vis <= 0.999f;
+                const bool differentiable = valid && opac * vis <= MAX_ALPHA;
                 // Keep initialized zeros when invalid or clamped, rather than
                 // multiplying zero by potentially overflowing geometry.
                 if (differentiable) {

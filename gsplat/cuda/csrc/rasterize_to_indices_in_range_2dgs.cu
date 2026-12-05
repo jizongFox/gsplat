@@ -1,6 +1,7 @@
 #include "bindings.h"
 #include "types.cuh"
 #include "2dgs.cuh"
+#include "raster_alpha.cuh"
 #include <cooperative_groups.h>
 #include <cub/cub.cuh>
 #include <cuda_runtime.h>
@@ -174,14 +175,14 @@ __global__ void rasterize_to_indices_in_range_kernel(
             const T gauss_weight = min(gauss_weight_3d, gauss_weight_2d);
 
             const T sigma = 0.5f * gauss_weight;
-            T alpha = min(0.999f, opac * __expf(-sigma));
+            T alpha = min(MAX_ALPHA, opac * __expf(-sigma));
 
-            if (sigma < 0.f || alpha < 1.f / 255.f) {
+            if (sigma < 0.f || alpha < ALPHA_THRESHOLD) {
                 continue;
             }
 
             next_trans = trans * (1.0f - alpha);
-            if (next_trans <= 1e-4) { // this pixel is done: exclusive
+            if (next_trans <= TRANSMITTANCE_THRESHOLD) { // this pixel is done: exclusive
                 done = true;
                 break;
             }
