@@ -1080,11 +1080,10 @@ def rasterization_2dgs(
     This function supports a handful of features, similar to the :func:`rasterization` function.
 
     .. warning::
-        With `packed=True`, gradients with respect to camera intrinsics `Ks` and
-        camera transforms `viewmats` are partial and use only direct
-        `ray_transforms` VJPs. With `packed=False`, camera gradients include the
-        CUDA-accumulated `ray_transforms` VJP and the direct normal-to-viewmat
-        rotation term.
+        Gradients with respect to camera transforms `viewmats` and intrinsics `Ks`
+        need `packed=False`: with `packed=True` the backward raises if either
+        needs a gradient. Only `fx`, `fy`, `cx` and `cy` of `Ks` are used, so the
+        other entries receive zero gradient.
 
     Args:
         means: The 3D centers of the Gaussians. [N, 3]
