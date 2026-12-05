@@ -65,9 +65,10 @@ maps splat coordinates :math:`(u, v, 1)` to homogeneous pixel coordinates :math:
 :math:`z` is the camera-space depth. It is returned as ``ray_transforms`` (row-major); its rows are
 written :math:`M_u, M_v, M_w`.
 
-**Bounding box.** The 1-sigma circle :math:`u^2 + v^2 = 1` projects to an ellipse. A screen line
-:math:`\mathbf{l}`, i.e. :math:`l_0 x + l_1 y + l_2 = 0`, is tangent to it iff
-:math:`\mathbf{l}^T S \mathbf{l} = 0`, with the dual conic :math:`S = M \,\mathrm{diag}(1, 1, -1)\, M^T`.
+**Bounding box.** The 1-sigma circle :math:`u^2 + v^2 = 1` projects to an ellipse. Define the symmetric
+:math:`3 \times 3` matrix :math:`S = M \,\mathrm{diag}(1, 1, -1)\, M^T`, the dual conic of that ellipse, with entries
+:math:`S_{ij}`. A screen line :math:`\mathbf{l}`, i.e. :math:`l_0 x + l_1 y + l_2 = 0`, is tangent to the ellipse iff
+:math:`\mathbf{l}^T S \mathbf{l} = 0`.
 The vertical tangents :math:`x = a` solve :math:`S_{22} a^2 - 2 S_{02} a + S_{00} = 0`, so the
 ellipse center and the squared half width are
 

@@ -1,6 +1,7 @@
 % gsplat 中的 2DGS：从原理到代码（LaTeX 版，内容与 2DGS_TUTORIAL_CN.md 相同）
 %
 % 编译（在 docs/ 下）：latexmk -xelatex -outdir=tex_build 2DGS_TUTORIAL_CN.tex
+% 编译好的 PDF 提交在 docs/2DGS_TUTORIAL_CN.pdf；修改本文件后请重新编译并更新它。
 % 需要 TeX Live 的 ctex、pgfplots、tcolorbox。系统装有 Noto CJK SC 字体时使用它，
 % 否则使用 TeX Live 自带的 Fandol 字体。
 
@@ -200,23 +201,30 @@ $P(u, v)$ 是 splat 平面上的点（世界系），$G(u, v)$ 是这个点的�
 
 \subsection{从 \texorpdfstring{$(u, v)$}{(u, v)} 到像素}
 
-在相机系里，splat 上的点是
+splat 上的点 $P(u, v)$（第~\ref{sec:geometry} 节）在相机系中的坐标是
 \begin{equation}
-  \vect{q}_{\mathrm{cam}} = u\, R s_u \vect{t}_u + v\, R s_v \vect{t}_v + \vect{p}_c = U \vect{q},
-  \qquad U = \big[\, R s_u \vect{t}_u \;\big|\; R s_v \vect{t}_v \;\big|\; R\vect{p}_k + \vect{t} \,\big].
+  \vect{q}_{\mathrm{cam}} = R\, P(u, v) + \vect{t} = u\, R s_u \vect{t}_u + v\, R s_v \vect{t}_v + \vect{p}_c .
 \end{equation}
-再乘以 $K$，得到像素的齐次坐标（$z$ 是 $\vect{q}_{\mathrm{cam}}$ 的 $z$ 分量，即这个点在相机系的深度）：
+把三个系数向量排成一个 $3 \times 3$ 矩阵，定义
+\begin{equation}
+  U = \big[\, R s_u \vect{t}_u \;\big|\; R s_v \vect{t}_v \;\big|\; R\vect{p}_k + \vect{t} \,\big]
+  \qquad \text{（代码中的 \code{uv_to_cam}）},
+\end{equation}
+于是 $\vect{q}_{\mathrm{cam}} = U \vect{q}$，其中 $\vect{q} = (u, v, 1)\T$。再定义\textbf{射线变换}（ray transform）
 \begin{equation}\label{eq:ray}
-  \begin{pmatrix} x z \\ y z \\ z \end{pmatrix} = K \vect{q}_{\mathrm{cam}} = M \vect{q},
-  \qquad
-  M = K U = \big[\, K R s_u \vect{t}_u \;\big|\; K R s_v \vect{t}_v \;\big|\; K (R\vect{p}_k + \vect{t}) \,\big].
+  M = K U = \big[\, K R s_u \vect{t}_u \;\big|\; K R s_v \vect{t}_v \;\big|\; K (R\vect{p}_k + \vect{t}) \,\big] \in \mathbb{R}^{3 \times 3}.
 \end{equation}
-这个 $3 \times 3$ 矩阵 $M$ 就是\textbf{射线变换}。
+记 $z$ 为 $\vect{q}_{\mathrm{cam}}$ 的 $z$ 分量（这个点在相机系的深度），$(x, y)$ 为它投影到屏幕上的像素坐标。$K$ 的第三行是
+$(0, 0, 1)$，所以
+\begin{equation}
+  \begin{pmatrix} x z \\ y z \\ z \end{pmatrix} = K \vect{q}_{\mathrm{cam}} = M \vect{q},
+\end{equation}
+也就是说，$M$ 把 splat 平面上的齐次坐标 $\vect{q}$ 直接映到像素的齐次坐标。
 
 \paragraph{按列看} 前两列是两个（带尺度的）切向量的像，第三列是 splat 中心的像。令 $(u, v) = (0, 0)$，
 就得到中心点的投影 $(M_{02} / M_{22},\ M_{12} / M_{22})$。
 
-\paragraph{按行看}
+\paragraph{按行看} 把 $M$ 的三行（行向量）依次记作 $M_u$、$M_v$、$M_w$，上式逐行写开是
 \begin{equation}
   M_u \vect{q} = x z, \quad M_v \vect{q} = y z, \quad M_w \vect{q} = z,
   \qquad x = \frac{M_u \vect{q}}{M_w \vect{q}}, \quad y = \frac{M_v \vect{q}}{M_w \vect{q}}.
@@ -258,7 +266,7 @@ CUDA kernel 里用 \code{g * 9 + 0..2} 读 $M_u$，\code{g * 9 + 3..5} 读 $M_v$
 满足下面任一条件时 \code{radii = 0}，这个（相机, splat）对在后续步骤中被跳过：
 \begin{itemize}
 \item $z_c$ 不在 \code{[near_plane, far_plane]} 内；
-\item $S_{22} = 0$（$S_{22}$ 是第~\ref{sec:pullback} 节定义的一个量，等于 0 表示投影无界，见第~\ref{sec:s22} 节）；
+\item $S_{22} = 0$（$S_{22}$ 是第~\ref{sec:pullback} 节定义的矩阵 $S = M C M\T$ 的一个元素，等于 0 表示投影无界，见第~\ref{sec:s22} 节）；
 \item \code{radius <= radius_clip}（\code{radius} 是投影的像素半径，见第~\ref{sec:radius} 节）；
 \item 包围盒 $[\text{\code{means2d}} \pm \text{\code{radius}}]$ 完全在图像外。
 \end{itemize}
@@ -273,7 +281,7 @@ splat 的 $1\sigma$ 圆 $u^2 + v^2 = 1$ 投影到屏幕上，一般是一个椭�
 
 \subsection{先看一个例子}\label{sec:example}
 
-取 $K = I$，splat 正对相机，中心在相机系的 $(1, 0, 2)$，两个（带尺度的）切向量是 $(0.5, 0, 0)$ 和 $(0, 0.5, 0)$：
+取 $K = I$，splat 正对相机，中心在相机系的 $(1, 0, 2)$，两个（带尺度的）切向量在相机系中是 $(0.5, 0, 0)$ 和 $(0, 0.5, 0)$。由第~\ref{sec:ray} 节，$K = I$ 时 $M = U$，三列依次是这两个切向量和中心：
 \begin{equation}
   M = \begin{bmatrix} 0.5 & 0 & 1 \\ 0 & 0.5 & 0 \\ 0 & 0 & 2 \end{bmatrix},
   \qquad
@@ -327,29 +335,33 @@ splat 的 $1\sigma$ 圆 $u^2 + v^2 = 1$ 投影到屏幕上，一般是一个椭�
   x = a \iff M_u \vect{q} = a\, M_w \vect{q} \iff (M_u - a M_w)\, \vect{q} = 0 .
 \end{equation}
 记 $\vect{m} = M_u - a M_w = (m_0, m_1, m_2)$（一个 3 维向量），上式就是 splat 平面上的一条直线 $m_0 u + m_1 v + m_2 = 0$。
-原点到它的距离是 $|m_2| / \sqrt{m_0^2 + m_1^2}$；直线和单位圆相切，就是这个距离等于 1：
+原点到它的距离是 $|m_2| / \sqrt{m_0^2 + m_1^2}$；直线和单位圆相切，就是这个距离等于 1，即
 \begin{equation}
-  m_0^2 + m_1^2 - m_2^2 = 0 \iff \sum_k d_k m_k^2 = 0, \qquad \vect{d} = (1, 1, -1).
+  m_0^2 + m_1^2 - m_2^2 = 0 .
 \end{equation}
-把 $m_k = M_{uk} - a M_{wk}$ 代进去展开：
-\begin{align}
-  \sum_k d_k (M_{uk} - a M_{wk})^2
-  &= \sum_k d_k M_{uk}^2 - 2a \sum_k d_k M_{uk} M_{wk} + a^2 \sum_k d_k M_{wk}^2 \nonumber \\
-  &= S_{00} - 2a\, S_{02} + a^2 S_{22} = 0, \label{eq:quad}
-\end{align}
-其中
-\begin{equation}\label{eq:S}
-  S_{ij} = \sum_k d_k M_{ik} M_{jk} = M_{i0} M_{j0} + M_{i1} M_{j1} - M_{i2} M_{j2},
-\end{equation}
-下标 $i, j = 0, 1, 2$ 分别对应 $M_u, M_v, M_w$（即 $M_0 = M_u$、$M_1 = M_v$、$M_2 = M_w$）。代码写作
-\code{sum(dual_conic_diag * M_i * M_j)}：GLM 里 \code{vec3 * vec3} 是逐元素相乘，\code{sum} 再把三个分量加起来。
 
-\paragraph{矩阵 $S$} 把 9 个 $S_{ij}$（$i, j = 0, 1, 2$）排成一个 $3 \times 3$ 对称矩阵，记作 $S$。逐项展开 $M C M\T$
-（$C = \diag(1, 1, -1)$）的第 $(i, j)$ 个元素，正好是式~\eqref{eq:S} 的 $S_{ij}$，所以
-\begin{equation}
+\paragraph{写成矩阵形式} 记 $\vect{d} = (1, 1, -1)$、$C = \diag(\vect{d})$，把 $\vect{m}$ 看作行向量，相切条件就是
+$\vect{m} C \vect{m}\T = 0$。
+
+\paragraph{定义矩阵 $S$} 在代入 $\vect{m}$ 之前，先定义 $3 \times 3$ 对称矩阵
+\begin{equation}\label{eq:Smat}
   S = M C M\T .
 \end{equation}
-后面用到的都是它的元素：竖直切线用 $S_{00}, S_{02}, S_{22}$，水平切线用 $S_{11}, S_{12}, S_{22}$，交叉项 $S_{01}$ 只在
+$M$ 的三行是 $M_0 = M_u$、$M_1 = M_v$、$M_2 = M_w$，所以 $S$ 的第 $(i, j)$ 个元素是第 $i$ 行乘 $C$ 再乘第 $j$ 行的转置：
+\begin{equation}\label{eq:S}
+  S_{ij} = M_i C M_j\T = M_{i0} M_{j0} + M_{i1} M_{j1} - M_{i2} M_{j2} \qquad (i, j = 0, 1, 2),
+\end{equation}
+例如 $S_{00} = M_u C M_u\T$、$S_{02} = M_u C M_w\T$、$S_{22} = M_w C M_w\T$。代码写作
+\code{sum(dual_conic_diag * M_i * M_j)}：\code{dual_conic_diag} 就是 $\vect{d}$，GLM 里 \code{vec3 * vec3} 是逐元素相乘，
+\code{sum} 再把三个分量加起来。
+
+\paragraph{代入展开} 把 $\vect{m} = M_u - a M_w$ 代入 $\vect{m} C \vect{m}\T = 0$（$C$ 是对称矩阵，所以 $M_w C M_u\T = M_u C M_w\T$）：
+\begin{align}
+  (M_u - a M_w)\, C\, (M_u - a M_w)\T
+  &= M_u C M_u\T - 2a\, M_u C M_w\T + a^2\, M_w C M_w\T \nonumber \\
+  &= S_{00} - 2a\, S_{02} + a^2 S_{22} = 0 . \label{eq:quad}
+\end{align}
+三个系数正是 $S$ 的三个元素。后面还会用到它的其他元素：水平切线用 $S_{11}, S_{12}, S_{22}$，交叉项 $S_{01}$ 只在
 第~\ref{sec:axes} 节出现。$S$ 的几何意义见第~\ref{sec:dual} 节。
 
 用第~\ref{sec:example} 节的例子检查：$S_{00} = 0.5^2 + 0^2 - 1^2 = -0.75$，
@@ -398,15 +410,16 @@ const T radius = 3.f * sqrt(max(1e-4, max(half_extend.x, half_extend.y)));
 
 \subsection{\texorpdfstring{$S$}{S} 的几何意义：对偶二次曲线}\label{sec:dual}
 
-第~\ref{sec:pullback} 节只用了竖直线。把它推广到任意屏幕直线 $\vect{l} = (l_0, l_1, l_2)$，它表示 $l_0 x + l_1 y + l_2 = 0$。
-屏幕点 $\vect{p} \propto M\vect{q}$，所以
+第~\ref{sec:pullback} 节只用了竖直线。把它推广到任意屏幕直线 $\vect{l} = (l_0, l_1, l_2)\T$，它表示
+$l_0 x + l_1 y + l_2 = 0$，即 $\vect{l}\T \vect{p} = 0$。屏幕点满足 $\vect{p} \propto M\vect{q}$（第~\ref{sec:ray} 节），所以
 \begin{equation}
   \vect{l}\T (M \vect{q}) = (M\T \vect{l})\T \vect{q},
 \end{equation}
-也就是说，屏幕直线 $\vect{l}$ 拉回到 splat 平面是直线 $\vect{m} = M\T \vect{l} = l_0 M_u + l_1 M_v + l_2 M_w$。
-把相切条件 $\vect{m}\T C \vect{m} = 0$ 代回屏幕：
+也就是说，屏幕直线 $\vect{l}$ 拉回到 splat 平面，是系数为 $\vect{m} = M\T \vect{l} = l_0 M_u\T + l_1 M_v\T + l_2 M_w\T$ 的直线。
+第~\ref{sec:pullback} 节的 $\vect{m}$ 就是 $\vect{l} = (1, 0, -a)\T$ 时的特例（那里把它写成了行向量）。把那一节的相切条件
+$\vect{m}\T C \vect{m} = 0$ 代回屏幕：
 \begin{equation}\label{eq:dual}
-  \vect{l}\T (M C M\T) \vect{l} = 0 \iff \vect{l}\T S \vect{l} = 0, \qquad S = M C M\T, \quad C = \diag(1, 1, -1).
+  \vect{l}\T (M C M\T) \vect{l} = \vect{l}\T S \vect{l} = 0 \qquad \text{（$S = M C M\T$，式~\eqref{eq:Smat}）}.
 \end{equation}
 
 \begin{keypoint}
@@ -420,13 +433,19 @@ $S$ 把“拉回 splat 平面，再判断是否和单位圆相切”打包成了
 \item 单位圆的点方程是 $\vect{q}\T C \vect{q} = 0$，即 $u^2 + v^2 - 1 = 0$；它的对偶二次曲线是 $C^{-1}$。
   因为 $C^{-1} = C$，两者恰好是同一个矩阵，所以代码里只有一个 \code{dual_conic_diag}；但在 $S = M C M\T$ 里，
   它作用的是直线的系数。
-\item 屏幕椭圆的点方程是 $\vect{p}\T (M^{-\top} C M^{-1}) \vect{p} = 0$，需要求 $M$ 的逆；对偶形式只需要
-  $M$ 本身，所以代码用 $S$。两者的关系是 $M^{-\top} C M^{-1} \propto \adj(S) \propto S^{-1}$
-  （$\adj$ 是伴随矩阵），第~\ref{sec:complete} 节会用到。
+\item 屏幕椭圆的\textbf{点方程}：由 $\vect{p} \propto M\vect{q}$ 得 $\vect{q} \propto M^{-1}\vect{p}$，代入 $\vect{q}\T C \vect{q} = 0$ 得
+  $\vect{p}\T (M^{-\top} C M^{-1}) \vect{p} = 0$。记 $Q_{\mathrm{pt}} = M^{-\top} C M^{-1}$，它需要求 $M$ 的逆，而对偶形式只需要 $M$
+  本身，所以代码用 $S$。两者的关系是 $Q_{\mathrm{pt}} \propto \adj(S) \propto S^{-1}$（$\adj$ 是伴随矩阵，$\adj(S) = \det(S)\, S^{-1}$），
+  第~\ref{sec:complete} 节会用到。
 \end{itemize}
 
 \subsection{\texorpdfstring{$S_{22}$}{S22} 的含义与退化}\label{sec:s22}
 
+由式~\eqref{eq:S}，$S_{22} = M_w C M_w\T = M_{w0}^2 + M_{w1}^2 - M_{w2}^2$。代入第~\ref{sec:ray} 节的
+\begin{equation}
+  M_w = \big( (R s_u \vect{t}_u)_z,\ (R s_v \vect{t}_v)_z,\ z_c \big),
+\end{equation}
+得到
 \begin{equation}
   S_{22} = (R s_u \vect{t}_u)_z^2 + (R s_v \vect{t}_v)_z^2 - z_c^2 .
 \end{equation}
@@ -443,17 +462,20 @@ $z_c \pm \sqrt{(R s_u \vect{t}_u)_z^2 + (R s_v \vect{t}_v)_z^2}$。所以：
 
 \subsection{\texorpdfstring{\codeh{means2d}}{means2d} 是椭圆中心，不是 splat 中心点的投影}\label{sec:tilted}
 
-看一个倾斜的例子：$K = I$，splat 中心在 $(0, 0, 2)$，第一个切向量向深度方向倾斜 $60^\circ$，
-$s_u \vect{t}_u = (0.5, 0, 0.866)$，$s_v \vect{t}_v = (0, 1, 0)$：
+看一个倾斜的例子：$K = I$，相机系中（取 $R = I$、$\vect{t} = 0$）splat 中心在 $(0, 0, 2)$，第一个切向量向深度方向倾斜
+$60^\circ$，$s_u \vect{t}_u = (0.5, 0, 0.866)$，$s_v \vect{t}_v = (0, 1, 0)$。和第~\ref{sec:example} 节一样，$M$ 的三列依次是
+$(0.5, 0, 0.866)$、$(0, 1, 0)$、$(0, 0, 2)$，所以三行是
 \begin{equation}
-  M_u = (0.5, 0, 0), \quad M_v = (0, 1, 0), \quad M_w = (0.866, 0, 2),
-  \qquad x(\theta) = \frac{0.5 \cos\theta}{0.866 \cos\theta + 2}.
+  M_u = (0.5, 0, 0), \quad M_v = (0, 1, 0), \quad M_w = (0.866, 0, 2).
 \end{equation}
-沿 $1\sigma$ 圆 $(u, v) = (\cos\theta, \sin\theta)$：
+沿 $1\sigma$ 圆取 $\vect{q} = (\cos\theta, \sin\theta, 1)\T$，则
+$x(\theta) = \dfrac{M_u \vect{q}}{M_w \vect{q}} = \dfrac{0.5 \cos\theta}{0.866 \cos\theta + 2}$：
 \begin{itemize}
 \item $\theta = \pi$（这一侧离相机更近）：$x = -0.5 / 1.134 = -0.441$；
 \item $\theta = 0$（这一侧离相机更远）：$x = 0.5 / 2.866 = 0.174$；
-\item 椭圆中心 $x_c = (-0.441 + 0.174)/2 = -0.133$；用公式 $S_{02} / S_{22} = 0.433 / (-3.25) = -0.133$；
+\item 椭圆中心 $x_c = (-0.441 + 0.174)/2 = -0.133$；
+\item 用公式：$S_{02} = M_u C M_w\T = 0.5 \cdot 0.866 + 0 \cdot 0 - 0 \cdot 2 = 0.433$，
+  $S_{22} = M_w C M_w\T = 0.866^2 + 0^2 - 2^2 = -3.25$，$x_c = S_{02} / S_{22} = -0.133$；
 \item 中心点的投影 $M_{02} / M_{22} = 0 / 2 = 0$。
 \end{itemize}
 
@@ -510,17 +532,32 @@ $s_u \vect{t}_u = (0.5, 0, 0.866)$，$s_v \vect{t}_v = (0, 1, 0)$：
 
 代码没有直接计算长轴和短轴，但用同样的方法很容易得到。
 
-\paragraph{任意方向的切线} 取一个单位方向 $\vect{n} = (n_0, n_1)$，与它垂直的屏幕直线是 $n_0 x + n_1 y = a$，即
-$\vect{l} = (n_0, n_1, -a)$。代入 $\vect{l}\T S \vect{l} = 0$，再用韦达定理：
+\paragraph{把 $S$ 分块} 记 $S$ 左上角的 $2 \times 2$ 块为 $S_{2\times2}$，第三列的前两个元素为 $\vect{s}_2$：
 \begin{equation}
-  \text{两条切线的中点} = \vect{n}\T\vect{c}, \qquad
-  \text{半宽}^2(\vect{n}) = (\vect{n}\T\vect{c})^2 - \frac{\vect{n}\T S_{2\times2}\, \vect{n}}{S_{22}} = \vect{n}\T \Sigma\, \vect{n},
+  S = \begin{bmatrix} S_{2\times2} & \vect{s}_2 \\ \vect{s}_2\T & S_{22} \end{bmatrix}, \qquad
+  S_{2\times2} = \begin{bmatrix} S_{00} & S_{01} \\ S_{01} & S_{11} \end{bmatrix}, \qquad
+  \vect{s}_2 = \begin{pmatrix} S_{02} \\ S_{12} \end{pmatrix}.
 \end{equation}
+由第~\ref{sec:vieta} 节，椭圆中心 $\vect{c} = (S_{02} / S_{22},\ S_{12} / S_{22})\T = \vect{s}_2 / S_{22}$。
+
+\paragraph{任意方向的切线} 取一个单位方向 $\vect{n} = (n_0, n_1)\T$，与它垂直的屏幕直线是 $n_0 x + n_1 y = a$，即
+$\vect{l} = (n_0, n_1, -a)\T$。代入 $\vect{l}\T S \vect{l} = 0$：
+\begin{equation}
+  \vect{n}\T S_{2\times2}\, \vect{n} - 2a\, \vect{n}\T \vect{s}_2 + a^2 S_{22} = 0
+  \qquad \text{（$\vect{n} = (1, 0)\T$ 时就是式~\eqref{eq:quad}）}.
+\end{equation}
+两个根 $a_1, a_2$ 是方向 $\vect{n}$ 上的两条切线。用韦达定理（第~\ref{sec:vieta} 节）：
+\begin{align}
+  \frac{a_1 + a_2}{2} &= \frac{\vect{n}\T \vect{s}_2}{S_{22}} = \vect{n}\T \vect{c}, \qquad
+  a_1 a_2 = \frac{\vect{n}\T S_{2\times2}\, \vect{n}}{S_{22}}, \nonumber\\
+  \text{半宽}^2(\vect{n}) &= \Big(\frac{a_1 - a_2}{2}\Big)^2 = (\vect{n}\T\vect{c})^2 - \frac{\vect{n}\T S_{2\times2}\, \vect{n}}{S_{22}} .
+\end{align}
+
+\paragraph{定义 $\Sigma$} 因为 $(\vect{n}\T\vect{c})^2 = \vect{n}\T (\vect{c}\vect{c}\T) \vect{n}$，定义 $2 \times 2$ 对称矩阵
 \begin{equation}\label{eq:sigma}
-  \Sigma = \vect{c}\vect{c}\T - \frac{S_{2\times2}}{S_{22}}, \qquad
-  S_{2\times2} = \begin{bmatrix} S_{00} & S_{01} \\ S_{01} & S_{11} \end{bmatrix}.
+  \Sigma = \vect{c}\vect{c}\T - \frac{S_{2\times2}}{S_{22}},
 \end{equation}
-$\Sigma$ 就是屏幕椭圆的“协方差”：椭圆方程是 $(\vect{r} - \vect{c})\T \Sigma^{-1} (\vect{r} - \vect{c}) = 1$，$\vect{r} = (x, y)$。逐项写出来：
+就有 $\text{半宽}^2(\vect{n}) = \vect{n}\T \Sigma\, \vect{n}$。逐项写出来：
 \begin{equation}
   \Sigma_{00} = x_c^2 - \frac{S_{00}}{S_{22}}, \qquad
   \Sigma_{11} = y_c^2 - \frac{S_{11}}{S_{22}}, \qquad
@@ -529,14 +566,21 @@ $\Sigma$ 就是屏幕椭圆的“协方差”：椭圆方程是 $(\vect{r} - \ve
 前两项就是代码里的 \code{half_extend.x}、\code{half_extend.y}；$\Sigma_{01}$ 代码没有算
 （$S_{01}$ = \code{sum(dual_conic_diag * M_u * M_v)}）。
 
-\paragraph{长短轴} 半宽最大的方向是长轴，最小的方向是短轴。对称矩阵的 $\vect{n}\T\Sigma\vect{n}$ 在单位向量上的
-最大、最小值就是它的两个特征值，所以
+\paragraph{$\Sigma$ 就是屏幕椭圆的“协方差”} 即椭圆方程是 $(\vect{r} - \vect{c})\T \Sigma^{-1} (\vect{r} - \vect{c}) = 1$，
+$\vect{r} = (x, y)\T$。理由：中心为 $\vect{c}$ 的椭圆 $(\vect{r} - \vect{c})\T \Sigma^{-1} (\vect{r} - \vect{c}) = 1$ 可以写成
+$\vect{r} - \vect{c} = \Sigma^{1/2} \vect{w}$（$\|\vect{w}\| = 1$），它在方向 $\vect{n}$ 上的半宽是
+$\vect{n}\T(\vect{r} - \vect{c}) = (\Sigma^{1/2}\vect{n})\T \vect{w}$ 的最大值，即 $\|\Sigma^{1/2}\vect{n}\| = \sqrt{\vect{n}\T\Sigma\vect{n}}$，
+和上面算出的完全一样；而一个凸图形由它在各个方向上的半宽唯一确定。第~\ref{sec:complete} 节会从点方程再推一次，结果相同。
+
+\paragraph{长短轴} 半宽最大的方向是长轴，最小的方向是短轴。记 $\lambda_1 \ge \lambda_2$ 为 $\Sigma$ 的两个特征值；对称矩阵的
+$\vect{n}\T\Sigma\vect{n}$ 在单位向量上的最大、最小值就是 $\lambda_1$、$\lambda_2$，取到它们的方向就是对应的特征向量。
+$2 \times 2$ 的情形有闭式解：
 \begin{equation}
   \lambda_{1,2} = \frac{\Sigma_{00} + \Sigma_{11}}{2} \pm \sqrt{\Big(\frac{\Sigma_{00} - \Sigma_{11}}{2}\Big)^2 + \Sigma_{01}^2},
   \qquad
   \varphi = \tfrac{1}{2} \operatorname{atan2}(2\Sigma_{01},\ \Sigma_{00} - \Sigma_{11}),
 \end{equation}
-$\lambda_1 \ge \lambda_2$ 是 $\Sigma$ 的两个特征值，半长轴 $= \sqrt{\lambda_1}$，半短轴 $= \sqrt{\lambda_2}$，$\varphi$ 是长轴与 $x$ 轴的夹角。
+半长轴 $= \sqrt{\lambda_1}$，半短轴 $= \sqrt{\lambda_2}$，$\varphi$ 是长轴与 $x$ 轴的夹角。
 
 \paragraph{例子} 半长轴 2、半短轴 1、旋转 $45^\circ$ 的椭圆，$\Sigma = \begin{bmatrix} 2.5 & 1.5 \\ 1.5 & 2.5 \end{bmatrix}$
 （图~\ref{fig:axes}）。轴对齐包围盒只看对角线，半宽 $=$ 半高 $= \sqrt{2.5} \approx 1.58$，既不是 2 也不是 1。
@@ -558,7 +602,10 @@ $\lambda_1 \ge \lambda_2$ 是 $\Sigma$ 的两个特征值，半长轴 $= \sqrt{\
 \label{fig:axes}
 \end{figure}
 
-\paragraph{代码里哪些地方用到了椭圆的形状}
+\paragraph{代码里哪些地方用到了椭圆的形状} 先说明 \code{projected_surfel_radii}（\path{projected_surfel_radii.cu}）：它是一个单独
+导出的工具函数，\code{rasterization_2dgs} 不调用它。它在 splat 中心处把投影线性化：记 $J$ 为屏幕坐标 $(x, y)$ 对 $(u, v)$ 在
+$(u, v) = (0, 0)$ 处的 $2 \times 2$ 雅可比矩阵，用 $J J\T$ 近似 $\Sigma$（中心坐标会先被限制在图像附近），再取 $J J\T$ 的最大
+特征值 $\lambda_{\max}$。splat 正对相机时投影是仿射的，$J J\T = \Sigma$；splat 倾斜时两者不同。
 \begin{center}
 \small
 \begin{tabularx}{\linewidth}{@{}lXX@{}}
@@ -567,40 +614,42 @@ $\lambda_1 \ge \lambda_2$ 是 $\Sigma$ 的两个特征值，半长轴 $= \sqrt{\
 \midrule
 投影阶段的 \code{radius} & $\Sigma$ 的对角线 & 正方形包围盒 \\
 Compact Box（第~\ref{sec:cb} 节） & 完整的 $\Sigma^{-1}$，含交叉项 & 倾斜的椭圆和 tile 逐个求交 \\
-\code{projected_surfel_radii} & splat 中心处的局部线性近似 $J J\T$ & 近似的长轴半径 $3\sqrt{\lambda_{\max}}$，$\lambda_{\max}$ 是 $J J\T$ 的最大特征值 \\
+\code{projected_surfel_radii} & 局部线性近似 $J J\T$ & 近似的长轴半径 $3\sqrt{\lambda_{\max}}$ \\
 \bottomrule
 \end{tabularx}
 \end{center}
 
-\code{projected_surfel_radii}（\path{projected_surfel_radii.cu}）是一个单独导出的工具函数，
-\code{rasterization_2dgs} 不调用它。它用 $(x, y)$ 对 $(u, v)$ 在 splat 中心处的雅可比矩阵 $J$ 近似屏幕椭圆，
-$\Sigma \approx J J\T$（中心坐标会先被限制在图像附近）。splat 正对相机时投影是仿射的，这个近似是精确的；
-splat 倾斜时它和精确的 $\Sigma$ 不同。
-
 \subsection{另一条路：点方程与配方}\label{sec:complete}
 
-也可以从点方程出发，Compact Box 用的就是这条路。由第~\ref{sec:dual} 节，屏幕椭圆的点方程矩阵
-$Q_{\mathrm{pt}} \propto \adj(S)$（$\adj(S) = \det(S)\, S^{-1}$）。把它分块：
-\begin{equation}
-  Q_{\mathrm{pt}} = \begin{bmatrix} A & \vect{b} \\ \vect{b}\T & \gamma \end{bmatrix}, \qquad
-  \vect{r}\T A \vect{r} + 2 \vect{b}\T \vect{r} + \gamma = 0 \quad (\vect{r} = (x, y) \text{ 在椭圆上}),
-\end{equation}
-其中 $A$ 是 $2\times2$，$\vect{b}$ 是 $2\times1$，$\gamma$ 是标量。
+也可以从点方程出发，Compact Box 用的就是这条路。第~\ref{sec:dual} 节定义了屏幕椭圆的点方程矩阵
+$Q_{\mathrm{pt}} = M^{-\top} C M^{-1}$，并且 $Q_{\mathrm{pt}} \propto \adj(S)$。点方程乘上一个非零常数后不变，所以可以直接用
+$\adj(S)$ 代替 $Q_{\mathrm{pt}}$，不需要求 $M$ 的逆。
 
-\textbf{配方}，也就是把坐标原点平移到椭圆中心：令 $\vect{r} = \boldsymbol{\mu} + \boldsymbol{\Delta}$，选
-$\boldsymbol{\mu}$ 让一次项消失，即 $A\boldsymbol{\mu} + \vect{b} = 0$：
+把 $\adj(S)$ 分块：记左上角的 $2 \times 2$ 块为 $A$，第三列的前两个元素为 $\vect{b}$，右下角的元素为 $\gamma$：
 \begin{equation}
-  \boldsymbol{\mu} = -A^{-1}\vect{b}, \qquad
-  \boldsymbol{\Delta}\T A \boldsymbol{\Delta} = \kappa, \quad \kappa = \vect{b}\T A^{-1} \vect{b} - \gamma
-  \quad\Longrightarrow\quad
-  \boldsymbol{\Delta}\T \frac{A}{\kappa} \boldsymbol{\Delta} = 1, \quad \frac{A}{\kappa} = \Sigma^{-1}.
+  \adj(S) = \begin{bmatrix} A & \vect{b} \\ \vect{b}\T & \gamma \end{bmatrix}.
 \end{equation}
-$\boldsymbol{\mu}$ 就是椭圆中心，等于 \code{means2d}。一维的类比：$x^2 - 6x + 5 = 0$ 配方得 $(x - 3)^2 = 4$，
-3 是中心，4 是右边的常数。
+点 $\vect{r} = (x, y)\T$ 在椭圆上，当且仅当 $(x, y, 1)\, \adj(S)\, (x, y, 1)\T = 0$，即
+\begin{equation}
+  \vect{r}\T A \vect{r} + 2 \vect{b}\T \vect{r} + \gamma = 0 .
+\end{equation}
 
-\code{isect_tiles.cu} 的 \code{cb_derive_q_from_ray_transform} 正是这么做的：先由 $M$ 算出 $S$ 的 6 个元素，再用
-伴随矩阵得到 \code{c00}…\code{c22}（$A$、$\vect{b}$、$\gamma$ 的元素），然后计算 $\boldsymbol{\mu}$、$\kappa$（代码中的 \code{k}）和 $Q = A / \kappa$（代码中的 \code{q00}、
-\code{q01}、\code{q11}）。数值上 $Q = \Sigma^{-1}$，$\boldsymbol{\mu} = $ \code{means2d}。
+\textbf{配方}，也就是把坐标原点平移到椭圆中心。定义 $\boldsymbol{\mu} = -A^{-1}\vect{b}$（使 $A\boldsymbol{\mu} + \vect{b} = 0$），
+令 $\vect{r} = \boldsymbol{\mu} + \boldsymbol{\Delta}$ 代入：一次项 $2\boldsymbol{\Delta}\T(A\boldsymbol{\mu} + \vect{b})$ 为 0，常数项
+$\boldsymbol{\mu}\T A \boldsymbol{\mu} + 2\vect{b}\T\boldsymbol{\mu} + \gamma = \gamma - \vect{b}\T A^{-1}\vect{b}$。再定义
+\begin{equation}
+  \kappa = \vect{b}\T A^{-1} \vect{b} - \gamma, \qquad Q = A / \kappa,
+\end{equation}
+方程就变成
+\begin{equation}
+  \boldsymbol{\Delta}\T A \boldsymbol{\Delta} = \kappa \iff \boldsymbol{\Delta}\T Q \boldsymbol{\Delta} = 1 .
+\end{equation}
+和第~\ref{sec:axes} 节的 $(\vect{r} - \vect{c})\T \Sigma^{-1} (\vect{r} - \vect{c}) = 1$ 对比，$\boldsymbol{\mu}$ 就是椭圆中心 $\vect{c}$
+（等于 \code{means2d}），$Q = \Sigma^{-1}$。一维的类比：$x^2 - 6x + 5 = 0$ 配方得 $(x - 3)^2 = 4$，3 是中心，4 是右边的常数。
+
+\code{isect_tiles.cu} 的 \code{cb_derive_q_from_ray_transform} 正是这么做的：先由 $M$ 算出对称矩阵 $S$ 的 6 个独立元素，再按伴随
+矩阵的公式得到 \code{c00}…\code{c22}（即 $A$、$\vect{b}$、$\gamma$ 的元素），然后计算 $\boldsymbol{\mu}$、$\kappa$（代码中的
+\code{k}）和 $Q$（代码中的 \code{q00}、\code{q01}、\code{q11}）。
 
 % ======================================================================
 \section{Tile 求交、排序与 Compact Box}\label{sec:tiles}
@@ -610,12 +659,13 @@ $\boldsymbol{\mu}$ 就是椭圆中心，等于 \code{means2d}。一维的类比�
 对每个 \code{radii > 0} 的（相机, splat）：
 \begin{enumerate}
 \item 用 $[\text{\code{means2d}} \pm \text{\code{radius}}]$ 换算出 tile 范围 $[\text{\code{tile_min}}, \text{\code{tile_max}})$。
-\item 对范围内的每个 tile 生成一个 64 位的键：
+\item 对范围内的每个 tile 生成一个 64 位的排序键。记 \code{camera_id} 为相机编号，\code{tile_id} 为 tile 在图像中的编号
+  （按行展开），\code{tile_n_bits} 为表示 \code{tile_id} 需要的位数，键是
   \[
     \text{\code{isect_id}} = (\text{\code{camera_id}} \ll (32 + \text{\code{tile_n_bits}}))
     \;|\; (\text{\code{tile_id}} \ll 32) \;|\; \text{depth 的 float32 位模式}.
   \]
-  \code{tile_n_bits} 是表示 \code{tile_id} 需要的位数。深度为正数时，float32 的位模式按整数比较的顺序与按数值比较相同。
+  这里的 depth 是 splat 的中心深度 \code{depths}。深度为正数时，float32 的位模式按整数比较的顺序与按数值比较相同。
 \item 把所有键排序以后，同一相机、同一 tile 的条目排在一起，并按 \textbf{splat 中心深度}
   \code{depths} $= z_c$ 从近到远排列。\code{flatten_ids} 记录排序后每个条目对应 \code{[C * N]}（或 \code{[nnz]}）
   中的哪个下标；\code{isect_offset_encode} 给出每个 tile 在列表中的起点。
@@ -649,16 +699,17 @@ $M_w$），每个线程再从近到远处理这些 splat。
 
 \subsection{像素射线与 splat 平面的交点}\label{sec:intersect}
 
-像素中心 $(p_x, p_y)$ 是两条屏幕直线 $x = p_x$ 和 $y = p_y$ 的交点。和第~\ref{sec:dual} 节一样，把它们拉回 splat 平面：
+像素中心 $(p_x, p_y)$ 是两条屏幕直线 $x = p_x$ 和 $y = p_y$ 的交点。和第~\ref{sec:dual} 节一样，用 $M\T\vect{l}$ 把它们拉回
+splat 平面，得到两个 3 维向量 $\vect{h}_u$、$\vect{h}_v$：
 \begin{align}
-  x = p_x \;\;\text{即}\;\; \vect{l} = (-1, 0, p_x) \quad&\longrightarrow\quad \vect{h}_u = M\T \vect{l} = p_x M_w - M_u, \\
-  y = p_y \;\;\text{即}\;\; \vect{l} = (0, -1, p_y) \quad&\longrightarrow\quad \vect{h}_v = M\T \vect{l} = p_y M_w - M_v .
+  x = p_x \;\;\text{即}\;\; \vect{l} = (-1, 0, p_x)\T \quad&\longrightarrow\quad \vect{h}_u = M\T \vect{l} = p_x M_w\T - M_u\T, \\
+  y = p_y \;\;\text{即}\;\; \vect{l} = (0, -1, p_y)\T \quad&\longrightarrow\quad \vect{h}_v = M\T \vect{l} = p_y M_w\T - M_v\T .
 \end{align}
-含义：$\vect{h}_u \cdot \vect{q} = p_x (M_w \vect{q}) - M_u \vect{q} = p_x z - x z$，它等于 0 当且仅当 $\vect{q}$
+含义：$\vect{h}_u\T \vect{q} = p_x (M_w \vect{q}) - M_u \vect{q} = p_x z - x z$，它等于 0 当且仅当 $\vect{q}$
 投影后的 $x$ 坐标恰好是 $p_x$。$\vect{h}_v$ 同理。
 
-要找的点 $\vect{q}$ 同时满足 $\vect{h}_u \cdot \vect{q} = 0$ 和 $\vect{h}_v \cdot \vect{q} = 0$，也就是同时垂直于
-$\vect{h}_u$ 和 $\vect{h}_v$，所以它和两者的叉积平行：
+要找的点 $\vect{q}$ 同时满足 $\vect{h}_u\T \vect{q} = 0$ 和 $\vect{h}_v\T \vect{q} = 0$，也就是同时垂直于
+$\vect{h}_u$ 和 $\vect{h}_v$，所以它和两者的叉积 $\boldsymbol{\zeta}$ 平行。记
 \begin{equation}
   \boldsymbol{\zeta} = \vect{h}_u \times \vect{h}_v, \qquad
   \vect{s} = \Big( \frac{\zeta_x}{\zeta_z},\ \frac{\zeta_y}{\zeta_z} \Big).
@@ -666,8 +717,10 @@ $\vect{h}_u$ 和 $\vect{h}_v$，所以它和两者的叉积平行：
 $\boldsymbol{\zeta}$ 就是代码里的 \code{ray_cross}，$\vect{s}$ 是像素射线与 splat 平面的交点 $(u, v)$。
 $\zeta_z = 0$ 表示射线与 splat 平面平行，跳过这个 splat。
 
-这和 $\vect{q} \propto M^{-1} (p_x, p_y, 1)\T$ 是一回事：展开 $\vect{h}_u \times \vect{h}_v$ 时 $M_w \times M_w = 0$，
-结果是 $\adj(M)\,(p_x, p_y, 1)\T$，而 $\adj(M) = \det(M)\, M^{-1}$。所以叉积相当于不显式求逆、直接算 $M^{-1}\vect{p}$。
+这和 $\vect{q} \propto M^{-1}\vect{p}$（$\vect{p} = (p_x, p_y, 1)\T$）是一回事：展开 $\vect{h}_u \times \vect{h}_v$ 时
+$M_w \times M_w = 0$，结果是 $p_x (M_v \times M_w) + p_y (M_w \times M_u) + (M_u \times M_v)$。以这三个叉积为列的矩阵正是 $M$ 的
+伴随矩阵 $\adj(M)$，而 $\adj(M) = \det(M)\, M^{-1}$，所以 $\boldsymbol{\zeta} = \adj(M)\,\vect{p} \propto M^{-1}\vect{p}$。
+叉积相当于不显式求逆、直接算 $M^{-1}\vect{p}$。
 
 \begin{keypoint}
 第~\ref{sec:dual} 节和这里用的是同一个操作：\textbf{屏幕直线 $\vect{l}$ 拉回 splat 平面就是 $M\T\vect{l}$}。
@@ -688,7 +741,7 @@ $\zeta_z = 0$ 表示射线与 splat 平面平行，跳过这个 splat。
 取 $\min$ 相当于权重取 $\max\big(e^{-\|\vect{s}\|^2/2},\ e^{-\|\Delta\vect{p}\|^2}\big)$：在 \code{means2d} 附近，即使
 splat 很小或几乎侧对相机，也至少有一个标准差约 0.7 像素的二维高斯，起抗锯齿作用。
 
-\subsection{混合（\texorpdfstring{\codeh{surfel_blend}}{surfel\_blend}）}
+\subsection{混合（\texorpdfstring{\codeh{surfel_blend}}{surfel\_blend}）}\label{sec:blend}
 
 按排好的顺序从近到远。$\text{color}_i$、$\vect{n}_i$ 是第 $i$ 个 splat 的颜色和（相机系）法向，$T_i$ 是混合它之前的透射率
 （$T_0 = 1$），\code{pix_out}、\code{normal_out} 是这个像素的累加结果（代码中同名）：
@@ -745,24 +798,30 @@ alpha 都低于阈值，所以输出和 \code{"pixel"} kernel 完全相同。
 \subsection{光栅化反向（\texorpdfstring{\codeh{rasterize_to_pixels_2dgs_bwd.cu}}{rasterize\_to\_pixels\_2dgs\_bwd.cu}）}\label{sec:raster-bwd}
 
 \paragraph{从后往前回放} 每个像素从 $T_{\text{final}} = 1 - \text{\code{render_alphas}}$ 出发，只处理排序列表中
-\code{last_ids} 及之前的条目，从远到近，用 $T_i = T_{i+1} / (1 - \alpha_i)$ 恢复每个 splat 之前的透射率。
-$\text{buffer} = \sum_{j>i} \text{vis}_j\, \text{color}_j$ 记录已经处理过的、更远的 splat 的贡献。
+\code{last_ids} 及之前的条目，从远到近，用 $T_i = T_{i+1} / (1 - \alpha_i)$ 恢复每个 splat 之前的透射率（$T_i$、$\text{vis}_i$
+的定义见第~\ref{sec:blend} 节）。回放时累加两个量，记录已经处理过的、更远的 splat 的贡献：
+\begin{equation}
+  \text{buffer} = \sum_{j>i} \text{vis}_j\, \text{color}_j, \qquad \text{buffer}_n = \sum_{j>i} \text{vis}_j\, \vect{n}_j .
+\end{equation}
 
-\paragraph{颜色和 alpha} 记 $\grad{\text{color}}$、$\grad{\alpha}_{\text{out}}$ 为这个像素的 \code{render_colors}、\code{render_alphas}
-收到的梯度，$\text{color}_{ik}$ 是 $\text{color}_i$ 的第 $k$ 个通道（$k$ 遍历颜色通道）：
+\paragraph{颜色和 alpha} 记 $\grad{\text{color}}$、$\grad{\alpha}_{\text{out}}$、$\grad{\vect{n}}_{\text{out}}$ 为这个像素的
+\code{render_colors}、\code{render_alphas}、\code{render_normals} 收到的梯度，$\text{color}_{ik}$ 是 $\text{color}_i$ 的第 $k$
+个通道（$k$ 遍历颜色通道；法向那一项遍历 3 个分量）：
 \begin{align}
-  \grad{\text{color}}_i &= \text{vis}_i\, \grad{\text{color}}, \nonumber\\
+  \grad{\text{color}}_i &= \text{vis}_i\, \grad{\text{color}}, \qquad \grad{\vect{n}}_i = \text{vis}_i\, \grad{\vect{n}}_{\text{out}}, \nonumber\\
   \grad{\alpha}_i &= \sum_k \Big( \text{color}_{ik} T_i - \frac{\text{buffer}_k}{1 - \alpha_i} \Big) \grad{\text{color}}_k
-    + (\text{法向的同类项}) \nonumber\\
+    + \sum_k \Big( n_{ik} T_i - \frac{\text{buffer}_{n,k}}{1 - \alpha_i} \Big) \grad{n}_{\text{out},k} \nonumber\\
   &\quad + \frac{T_{\text{final}}}{1 - \alpha_i} \Big( \grad{\alpha}_{\text{out}} - \sum_k \text{background}_k\, \grad{\text{color}}_k \Big)
     + (\text{distortion 项}). \nonumber
 \end{align}
-background 项只在有 \code{backgrounds} 时存在。$\alpha_i$ 没有被 0.999 截断时，$\grad{\text{opacity}} = w\, \grad{\alpha}_i$，
-$\grad{w} = \text{opacity} \cdot \grad{\alpha}_i$（$w$ 是第~\ref{sec:alpha} 节的高斯权重）。
+background 项只在有 \code{backgrounds} 时存在。distortion 项要先引入几个额外的累加量，形式较繁，本文从略，见
+\path{rasterize_to_pixels_2dgs_bwd.cu} 中处理 \code{v_render_distort} 的一段。$\alpha_i$ 没有被 0.999 截断时，
+$\grad{\text{opacity}} = w\, \grad{\alpha}_i$，$\grad{w} = \text{opacity} \cdot \grad{\alpha}_i$（$w$ 是第~\ref{sec:alpha} 节的高斯权重）。
 
 \paragraph{几何} 取决于前向的 $\min$ 选中了哪一项。
 \begin{itemize}
-\item $\rho_{3d}^2 \le \rho_{2d}^2$（用了交点）：梯度经 $\vect{s} \to \boldsymbol{\zeta} \to \vect{h}_u, \vect{h}_v \to M_u, M_v, M_w$ 传给射线变换：
+\item $\rho_{3d}^2 \le \rho_{2d}^2$（用了交点）：梯度经 $\vect{s} \to \boldsymbol{\zeta} \to \vect{h}_u, \vect{h}_v \to M_u, M_v, M_w$
+  传给射线变换（$\vect{s}$、$\boldsymbol{\zeta}$、$\vect{h}_u$、$\vect{h}_v$ 的定义见第~\ref{sec:intersect} 节）：
   \begin{align}
     \grad{\vect{s}} &= -w\, \vect{s}\, \grad{w}, \qquad
     \grad{\boldsymbol{\zeta}} = \frac{1}{\zeta_z} \big( \grad{s}_x,\ \grad{s}_y,\ -(\grad{s}_x s_x + \grad{s}_y s_y) \big), \nonumber\\
@@ -778,6 +837,9 @@ $\grad{w} = \text{opacity} \cdot \grad{\alpha}_i$（$w$ 是第~\ref{sec:alpha} �
   所以光栅化传给 \code{means2d} 的梯度\textbf{只来自低通项}；\code{absgrad=True} 时的 \code{means2d.absgrad} 也一样。
 \end{itemize}
 
+\paragraph{汇总} 每个像素算出的 $\grad{M}_u, \grad{M}_v, \grad{M}_w$ 对所有像素累加，作为每个 splat 的 $3 \times 3$ 梯度矩阵的
+三行输出，即代码中光栅化返回的 \code{v_ray_transforms}。下文把它记作 $\grad{M}_{\text{rast}}$。
+
 \paragraph{其他} 中位深度的梯度加到中位 splat 颜色的最后一个通道（深度）上；distortion 的梯度同时作用于 alpha 和
 深度通道；background 的梯度在 Python 里计算（$\sum \grad{\text{color}} \cdot (1 - \alpha)$）。每个 splat 的梯度先在
 warp 内求和，再用 \code{atomicAdd} 写回。浮点加法的顺序每次运行都可能不同，所以梯度在约 $10^{-6}$ 的相对量级上
@@ -785,11 +847,12 @@ warp 内求和，再用 \code{atomicAdd} 写回。浮点加法的顺序每次运
 
 \subsection{致密化梯度 \texorpdfstring{\codeh{gradient_2dgs}}{gradient\_2dgs}}\label{sec:densify}
 
+由第~\ref{sec:ray} 节，splat 中心点的投影是 $(x'_c, y'_c) = (M_{02} / M_{22},\ M_{12} / M_{22})$。记 $z = M_{22}$，则 $M$ 的
+第三列是 $K\vect{p}_c = (x'_c z,\ y'_c z,\ z)$。保持 $z$ 不变时 $\partial x'_c / \partial M_{02} = 1/z$，所以
+$\partial L / \partial x'_c = (\grad{M}_{\text{rast}})_{02} \cdot z$，$y$ 方向同理。gsplat 把这两个量作为致密化梯度：
 \begin{equation}
-  \grad{\text{densify}} = \big( \grad{M}_{02},\ \grad{M}_{12} \big) \cdot M_{22}.
+  \grad{\text{densify}} = \big( (\grad{M}_{\text{rast}})_{02},\ (\grad{M}_{\text{rast}})_{12} \big) \cdot M_{22}.
 \end{equation}
-$M$ 的第三列是 $K\vect{p}_c = (x'_c z,\ y'_c z,\ z)$，其中 $(x'_c, y'_c)$ 是 splat 中心点的投影，$z = M_{22}$。
-保持 $z$ 不变时 $\partial x'_c / \partial M_{02} = 1/z$，所以 $\partial L / \partial x'_c = \grad{M}_{02} \cdot z$。
 也就是说，这个梯度是 \textbf{splat 中心点投影位置} 在屏幕上的梯度，汇总了所有 tile 经射线变换传回的贡献。
 
 它借助 \code{rasterization_2dgs} 里一个形状和 \code{means2d} 相同的占位张量 \code{densify} 返回，存在
@@ -799,19 +862,26 @@ $M$ 的第三列是 $K\vect{p}_c = (x'_c z,\ y'_c z,\ z)$，其中 $(x'_c, y'_c)
 
 \subsection{投影反向（\texorpdfstring{\codeh{compute_ray_transforms_aabb_vjp}}{compute\_ray\_transforms\_aabb\_vjp}）}\label{sec:proj-bwd}
 
-输入是来自光栅化的 \code{v_ray_transforms}，以及 \code{v_means2d}、\code{v_depths}、\code{v_normals}。下面把累加中的
-$3 \times 3$ 梯度记作 $\grad{M}$。
+输入是第~\ref{sec:raster-bwd} 节的 $\grad{M}_{\text{rast}}$，以及 \code{means2d}、\code{depths}、\code{normals} 收到的梯度
+$\grad{\text{\code{means2d}}}$、$\grad{\text{depth}}$、$\grad{\vect{n}}$。以 $\grad{M} = \grad{M}_{\text{rast}}$ 为初值，依次加上深度和
+\code{means2d} 的贡献，再把 $\grad{M}$ 链式传回 splat 参数。
 \begin{enumerate}
-\item \textbf{深度}：\code{depths} $= M_{22}$，所以 $\grad{M}_{22} \mathrel{+}= \grad{\text{depth}}$（这个 splat 的 \code{depths} 收到的梯度）。
-\item \textbf{\code{means2d}}：对 $(S_{02}/S_{22},\ S_{12}/S_{22})$ 关于 $M_u, M_v, M_w$ 求导，加到 $\grad{M}$ 上。
-  $M_w$ 同时出现在 $S_{02}$（或 $S_{12}$）和 $S_{22}$ 中：
+\item \textbf{深度}：\code{depths} $= M_{22}$，所以 $\grad{M}_{22} \mathrel{+}= \grad{\text{depth}}$。
+\item \textbf{\code{means2d}}：由第~\ref{sec:pullback}、\ref{sec:vieta} 节，\code{means2d} $= (S_{02}/S_{22},\ S_{12}/S_{22})$，其中
+  $S_{ij} = M_i C M_j\T = \sum_k d_k M_{ik} M_{jk}$。对它关于 $M_u, M_v, M_w$ 求导，加到 $\grad{M}$ 上。$M_w$ 同时出现在
+  $S_{02}$（或 $S_{12}$）和 $S_{22}$ 中：
   \begin{equation}
     \frac{\partial (S_{02} / S_{22})}{\partial M_{wk}} = d_k \Big( \frac{M_{uk}}{S_{22}} - \frac{2 S_{02} M_{wk}}{S_{22}^2} \Big).
   \end{equation}
   提交 \code{3131b22} 修正了这里：之前在 $S_{02}$ 处只保留了 $M_{uk} M_{wk}$ 一项，对倾斜的 splat 误差约 10\%。
-\item \textbf{链式法则回到 splat 参数}：由 $M = KU$ 得 $\grad{U} = K\T \grad{M}$；由
-  $U = [R s_u \vect{t}_u \mid R s_v \vect{t}_v \mid R\vect{p}_k + \vect{t}]$ 得 $[\vect{g}_0 \mid \vect{g}_1 \mid \vect{g}_2] = R\T \grad{U}$（代码中这个矩阵叫 \code{v_RS}），三列
-  $\vect{g}_0, \vect{g}_1, \vect{g}_2$ 分别是 $s_u\vect{t}_u$、$s_v\vect{t}_v$、$\vect{p}_k$ 的梯度（世界系）：
+  累加完成的 $\grad{M}$ 在代码中叫 \code{v_ray_transforms_total}。
+\item \textbf{链式法则回到 splat 参数}：由第~\ref{sec:ray} 节，$M = KU$，$U = [R s_u \vect{t}_u \mid R s_v \vect{t}_v \mid R\vect{p}_k + \vect{t}]$。
+  先得到 $U$ 的梯度，再把它的三列转回世界系，记作 $\vect{g}_0, \vect{g}_1, \vect{g}_2$（代码中这个矩阵叫 \code{v_RS}）：
+  \begin{equation}
+    \grad{U} = K\T \grad{M}, \qquad [\vect{g}_0 \mid \vect{g}_1 \mid \vect{g}_2] = R\T \grad{U}.
+  \end{equation}
+  $\vect{g}_0, \vect{g}_1, \vect{g}_2$ 分别是 $s_u\vect{t}_u$、$s_v\vect{t}_v$、$\vect{p}_k$ 的梯度（世界系）。再由
+  $R_{\text{splat}} = [\vect{t}_u \mid \vect{t}_v \mid \vect{t}_w]$（第~\ref{sec:notation} 节）：
   \begin{equation}
     \grad{\vect{p}}_k \mathrel{+}= \vect{g}_2, \qquad
     \grad{s}_u = \vect{g}_0 \cdot \vect{t}_u, \qquad
@@ -823,24 +893,25 @@ $3 \times 3$ 梯度记作 $\grad{M}$。
 
 \subsection{相机梯度（\texorpdfstring{\codeh{viewmats}、\codeh{Ks}}{viewmats, Ks}）}\label{sec:cam-bwd}
 
-把射线变换写成 $M = K\, [R \mid \vect{t}]\, P_h$，其中 $P_h$ 把 $(u, v, 1)$ 映到 splat 点的世界系齐次坐标 $(P(u, v), 1)$（第~\ref{sec:geometry} 节）：
+先定义 $4 \times 3$ 矩阵
 \begin{equation}
-  P_h = \begin{bmatrix} s_u \vect{t}_u & s_v \vect{t}_v & \vect{p}_k \\ 0 & 0 & 1 \end{bmatrix} \quad (4 \times 3).
+  P_h = \begin{bmatrix} s_u \vect{t}_u & s_v \vect{t}_v & \vect{p}_k \\ 0 & 0 & 1 \end{bmatrix},
 \end{equation}
+它把 $(u, v, 1)\T$ 映到 splat 点的世界系齐次坐标 $(P(u, v), 1)\T$（第~\ref{sec:geometry} 节）。于是 $U = [R \mid \vect{t}]\, P_h$，
+$M = K\, [R \mid \vect{t}]\, P_h$。下面的 $\grad{M}$ 指第~\ref{sec:proj-bwd} 节累加完成后的结果。
 \begin{itemize}
 \item \textbf{viewmats}（\code{_v_viewmats_2dgs_unpacked}）：$\grad{[R \mid \vect{t}]} = K\T \grad{M} P_h\T$，再加上 CUDA
   里直接算出的法向项（法向 $R\vect{t}_w$ 对 $R$ 的梯度）。
-\item \textbf{Ks}（\code{_grad_K_2dgs_*}）：由 $U = K^{-1} M$，$M$ 的第 0 行是 $f_x U_0 + c_x U_2$，第 1 行是
-  $f_y U_1 + c_y U_2$（$U_i$、$\grad{M}_i$ 表示第 $i$ 行），所以
+\item \textbf{Ks}（\code{_grad_K_2dgs_*}）：记 $U_i$、$\grad{M}_i$ 为第 $i$ 行。由 $U = K^{-1} M$，$M$ 的第 0 行是
+  $f_x U_0 + c_x U_2$，第 1 行是 $f_y U_1 + c_y U_2$，所以（$\cdot$ 是点积）
   \begin{equation}
     \grad{f}_x = U_0 \cdot \grad{M}_0, \quad \grad{c}_x = U_2 \cdot \grad{M}_0, \quad
     \grad{f}_y = U_1 \cdot \grad{M}_1, \quad \grad{c}_y = U_2 \cdot \grad{M}_1,
   \end{equation}
   只对 \code{radii > 0} 的条目求和。具体实现由环境变量 \code{GSPLAT_GRAD_K_2DGS_IMPL} 选择：\code{reference}、
   \code{direct} 或 \code{visible_single_camera}（默认），测试保证它们和 \code{reference} 一致。
-\item 非 packed 模式下，这里的 $\grad{M}$ 包含了第~\ref{sec:proj-bwd} 节中 \code{means2d} 和深度的贡献。
-  \textbf{packed 模式}只用光栅化直接传来的 \code{v_ray_transforms}，也没有法向项，所以相机梯度不完整
-  （docstring 里有警告）。
+\item \textbf{packed 模式}用的不是第~\ref{sec:proj-bwd} 节累加后的 $\grad{M}$，而是 $\grad{M}_{\text{rast}}$，也没有法向项，
+  所以相机梯度不完整（docstring 里有警告）。
 \item 两种模式都会把相机梯度中的 NaN 和 Inf 置为 0。
 \end{itemize}
 
