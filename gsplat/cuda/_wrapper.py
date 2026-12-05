@@ -2453,7 +2453,7 @@ def rasterize_to_pixels_2dgs(
             )
         center_channel = depth_channel % channels
     intersection = depth_source == "intersection"
-    composite_depth = intersection and depth_channel is not None
+    replace_depth_channel = intersection and depth_channel is not None
     # The kernels read the centre depth from the last channel, a compile-time
     # index (raster_alpha_2dgs.cuh): move it there when it is not.
     if center_channel != channels - 1:
@@ -2516,7 +2516,7 @@ def rasterize_to_pixels_2dgs(
         distloss,
         forward == "subtile",
         intersection,
-        composite_depth,
+        replace_depth_channel,
     )
 
     if padded_channels > 0:
@@ -2635,7 +2635,7 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
         distloss: bool,
         subtile: bool,
         intersection: bool,
-        composite_depth: bool,
+        replace_depth_channel: bool,
     ) -> Tuple[Tensor, Tensor]:
         (
             render_colors,
@@ -2645,7 +2645,7 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
             render_median,
             last_ids,
             median_ids,
-            render_center_depth,
+            center_depth_moment,
         ) = _make_lazy_cuda_func("rasterize_to_pixels_fwd_2dgs")(
             means2d,
             ray_transforms,
@@ -2661,10 +2661,7 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
             flatten_ids,
             subtile,
             intersection,
-            composite_depth,
-            # the depth channel then holds hit depths; the distortion backward
-            # needs the centre moment, whether or not distloss is set
-            intersection,
+            replace_depth_channel,
         )
 
         ctx.save_for_backward(
@@ -2681,7 +2678,7 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
             render_alphas,
             last_ids,
             median_ids,
-            render_center_depth,
+            center_depth_moment,
         )
         ctx.width = width
         ctx.height = height
@@ -2689,7 +2686,7 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
         ctx.absgrad = absgrad
         ctx.distloss = distloss
         ctx.intersection = intersection
-        ctx.composite_depth = composite_depth
+        ctx.replace_depth_channel = replace_depth_channel
 
         # doubel to float
         render_alphas = render_alphas.float()
@@ -2724,7 +2721,7 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
             render_alphas,
             last_ids,
             median_ids,
-            render_center_depth,
+            center_depth_moment,
         ) = ctx.saved_tensors
         width = ctx.width
         height = ctx.height
@@ -2763,8 +2760,8 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
             v_render_median.contiguous(),
             absgrad,
             ctx.intersection,
-            ctx.composite_depth,
-            render_center_depth,
+            ctx.replace_depth_channel,
+            center_depth_moment,
         )
         if absgrad:
             means2d.absgrad = v_means2d_abs

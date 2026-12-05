@@ -42,11 +42,11 @@ def _raw(
     backgrounds=None,
     masks=None,
     depth_source="center",
-    composite_depth=False,
-    keep_center_depth=False,
+    replace_depth_channel=False,
 ):
     """The CUDA op: all eight outputs (the last one, the centre-depth moment,
-    is empty unless kept). The last colour channel is the centre depth."""
+    is None outside the intersection mode). The last colour channel is the
+    centre depth."""
     from gsplat.cuda._wrapper import _make_lazy_cuda_func
 
     return _make_lazy_cuda_func("rasterize_to_pixels_fwd_2dgs")(
@@ -64,13 +64,15 @@ def _raw(
         ids,
         forward == "subtile",
         depth_source == "intersection",
-        composite_depth,
-        keep_center_depth,
+        replace_depth_channel,
     )
 
 
 def _assert_same(out, ref):
     for name, a, b in zip(OUTPUTS, out, ref):
+        if a is None or b is None:
+            assert a is None and b is None, name
+            continue
         assert torch.equal(a, b) or torch.allclose(
             a, b, rtol=0, atol=0, equal_nan=True
         ), name
@@ -133,12 +135,10 @@ def _garden(channels, width=250, height=170, packed=False):
 
 
 # depth arguments of the raw op: the centre mode, and the intersection mode
-# with the hit depth composited and the centre moment kept
+# with the hit depth composited in the depth channel
 DEPTHS = {
     "center": {},
-    "intersection": dict(
-        depth_source="intersection", composite_depth=True, keep_center_depth=True
-    ),
+    "intersection": dict(depth_source="intersection", replace_depth_channel=True),
 }
 
 
@@ -177,6 +177,58 @@ def test_2dgs_subtile_forward_is_identical(channels, depth):
 def test_2dgs_subtile_forward_packed():
     s = _garden(4, packed=True)
     _assert_same(_raw_scene(s, "subtile"), _raw_scene(s, "pixel"))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_2dgs_backward_needs_the_centre_moment_in_intersection_mode():
+    """The intersection mode's distortion backward reads the centre-depth
+    moment the forward kept. The raw backward op refuses to run without it,
+    rather than dropping the distortion gradient, and refuses one in the centre
+    mode."""
+    from gsplat.cuda._wrapper import _make_lazy_cuda_func
+
+    s = _garden(4)
+    backward = _make_lazy_cuda_func("rasterize_to_pixels_bwd_2dgs")
+
+    def run(depth, moment):
+        colors, alphas, normals, distort, median, last_ids, median_ids, kept = (
+            _raw_scene(s, "pixel", **DEPTHS[depth])
+        )
+        intersection = depth == "intersection"
+        return backward(
+            s["means2d"],
+            s["rt"],
+            s["colors"],
+            s["opacities"],
+            s["normals"],
+            s["backgrounds"],
+            None,
+            s["width"],
+            s["height"],
+            16,
+            s["offsets"],
+            s["ids"],
+            colors,
+            alphas,
+            last_ids,
+            median_ids,
+            torch.ones_like(colors),
+            torch.ones_like(alphas),
+            torch.ones_like(normals),
+            torch.ones_like(distort),
+            torch.ones_like(median),
+            False,
+            intersection,
+            intersection,
+            {"kept": kept, "none": None, "zeros": torch.zeros_like(alphas)}[moment],
+        )
+
+    run("intersection", "kept")
+    run("center", "kept")  # None
+    with pytest.raises(RuntimeError, match="centre-depth moment"):
+        run("intersection", "none")
+    with pytest.raises(RuntimeError, match="centre-depth moment"):
+        run("center", "zeros")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
@@ -321,7 +373,7 @@ def test_2dgs_masked_tiles_render_empty_pixels(forward, channels, depth):
     full = _raw_scene(s, "pixel", **DEPTHS[depth])
     out = _raw_scene(s, forward, masks, **DEPTHS[depth])
     for a, b in zip(out, full):
-        if a.numel():
+        if a is not None:
             assert torch.equal(a[~masked], b[~masked])
 
 

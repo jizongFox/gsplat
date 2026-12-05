@@ -37,7 +37,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     const uint32_t tile_height,
     const int32_t *__restrict__ tile_offsets, // [C, tile_height, tile_width]
     const int32_t *__restrict__ flatten_ids,  // [n_isects]
-    const bool composite,                     // INTERSECTION: the forward composited the hit depth in the last channel (raster_alpha_2dgs.cuh)
+    const bool replace_depth_channel,         // INTERSECTION: the forward composited the hit depth in the last channel (raster_alpha_2dgs.cuh)
 
     // fwd outputs
     const S *__restrict__ render_colors,    // [C, image_height, image_width,
@@ -45,7 +45,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     const S *__restrict__ render_alphas,    // [C, image_height, image_width, 1]
     const int32_t *__restrict__ last_ids,   // [C, image_height, image_width]     // the id to last gaussian that got intersected 
     const int32_t *__restrict__ median_ids, // [C, image_height, image_width]     // the id to the gaussian that brings the opacity over 0.5
-    const S *__restrict__ render_center_depth, // [C, image_height, image_width, 1] or nullptr // sum(T_i alpha_i z_center_i) of the intersection mode
+    const S *__restrict__ center_depth_moment, // [C, image_height, image_width, 1] in the intersection mode, else nullptr // sum(T_i alpha_i z_center_i) from the forward
 
     // grad outputs
     const S *__restrict__ v_render_colors,  // [C, image_height, image_width,     // RGB
@@ -94,17 +94,11 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     if (masks != nullptr) {
         masks += camera_id * tile_height * tile_width;
     }
-    // In the intersection mode the depth channel of render_colors holds hit
-    // depths, so the distortion (defined on centre depths) needs the centre
-    // moment kept by the forward; without it its gradient is not propagated.
-    const bool with_distort =
-        v_render_distort != nullptr &&
-        (!INTERSECTION || render_center_depth != nullptr);
-    if (with_distort) {
+    if (v_render_distort != nullptr) {
         v_render_distort += camera_id * image_height * image_width;
-        if (render_center_depth != nullptr) {
-            render_center_depth += camera_id * image_height * image_width;
-        }
+    }
+    if constexpr (INTERSECTION) {
+        center_depth_moment += camera_id * image_height * image_width;
     }
 
     // when the mask is provided, do nothing and return if
@@ -197,12 +191,13 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     S v_distort = 0.f;
     S accum_d, accum_w;
     S accum_d_buffer, accum_w_buffer, distort_buffer;
-    if (with_distort) {
+    if (v_render_distort != nullptr) {
         v_distort = v_render_distort[pix_id];
-        // total centre-depth moment sum(T_i alpha_i z_center_i): the kept
-        // moment, or the centre depth channel without its background term
-        if (render_center_depth != nullptr) {
-            accum_d_buffer = render_center_depth[pix_id];
+        // total centre-depth moment sum(T_i alpha_i z_center_i): in the
+        // intersection mode the depth channel may hold hit depths, so the
+        // forward kept it; otherwise the depth channel without its background
+        if constexpr (INTERSECTION) {
+            accum_d_buffer = center_depth_moment[pix_id];
         } else {
             accum_d_buffer =
                 render_colors[pix_id * COLOR_DIM + COLOR_DIM - 1];
@@ -379,7 +374,8 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
 
             // the per-pixel value the forward composited in channel k
             const auto surfel_value = [&](const uint32_t tt, const uint32_t k) {
-                return (INTERSECTION && k == COLOR_DIM - 1 && composite)
+                return (INTERSECTION && k == COLOR_DIM - 1 &&
+                        replace_depth_channel)
                            ? z_hit
                            : rgbs_batch[tt * COLOR_DIM + k];
             };
@@ -449,7 +445,8 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                 const S fac = alpha * T;
                 GSPLAT_PRAGMA_UNROLL
                 for (uint32_t k = 0; k < COLOR_DIM; ++k) {
-                    if (INTERSECTION && k == COLOR_DIM - 1 && composite) {
+                    if (INTERSECTION && k == COLOR_DIM - 1 &&
+                        replace_depth_channel) {
                         // the forward composited the hit depth here
                         v_z_hit += fac * v_render_c[k];
                     } else {
@@ -497,7 +494,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                 }
 
                 // contribution from distortion
-                if (with_distort) {
+                if (v_render_distort != nullptr) {
                     // centre depth (the distortion never uses the hit depth)
                     S depth = rgbs_batch[t * COLOR_DIM + COLOR_DIM - 1];
                     S dl_dw =
@@ -703,11 +700,11 @@ call_kernel_with_dim(
     const torch::Tensor &v_render_median,  // [C, image_height, image_width, 1]
     // options
     bool absgrad,
-    // depth (raster_alpha_2dgs.cuh), as in the forward; the centre moment is
-    // empty unless kept
+    // depth (raster_alpha_2dgs.cuh), as in the forward, and the forward's
+    // centre-depth moment (intersection mode only)
     const bool intersection,
-    const bool composite,
-    const torch::Tensor &render_center_depth // [C, image_height, image_width, 1] or [0, ...]
+    const bool replace_depth_channel,
+    const at::optional<torch::Tensor> &center_depth_moment // [C, image_height, image_width, 1]
 ) {
 
     GSPLAT_DEVICE_GUARD(means2d);
@@ -733,9 +730,19 @@ call_kernel_with_dim(
     if (masks.has_value()) {
         GSPLAT_CHECK_INPUT(masks.value());
     }
-    const bool has_center_depth = render_center_depth.numel() > 0;
-    if (has_center_depth) {
-        GSPLAT_CHECK_INPUT(render_center_depth);
+    // The intersection mode's distortion backward reads the moment the forward
+    // kept; without it its gradient would silently be lost.
+    TORCH_CHECK(
+        center_depth_moment.has_value() == intersection,
+        "the centre-depth moment of the forward is needed in, and only in, the "
+        "intersection mode"
+    );
+    if (intersection) {
+        GSPLAT_CHECK_INPUT(center_depth_moment.value());
+        TORCH_CHECK(
+            center_depth_moment.value().sizes() == render_alphas.sizes(),
+            "center_depth_moment must have the shape of render_alphas"
+        );
     }
 
     bool packed = means2d.dim() == 2;
@@ -803,13 +810,13 @@ call_kernel_with_dim(
                 tile_height,
                 tile_offsets.data_ptr<int32_t>(),
                 flatten_ids.data_ptr<int32_t>(),
-                composite,
+                replace_depth_channel,
                 render_colors.data_ptr<float>(),
                 render_alphas.data_ptr<float>(),
                 last_ids.data_ptr<int32_t>(),
                 median_ids.data_ptr<int32_t>(),
-                has_center_depth ? render_center_depth.data_ptr<float>()
-                                 : nullptr,
+                intersection ? center_depth_moment.value().data_ptr<float>()
+                             : nullptr,
                 v_render_colors.data_ptr<float>(),
                 v_render_alphas.data_ptr<float>(),
                 v_render_normals.data_ptr<float>(),
@@ -888,17 +895,18 @@ rasterize_to_pixels_bwd_2dgs_tensor(
     const torch::Tensor &v_render_median,  // [C, image_height, image_width, 1]
     // options
     bool absgrad,
-    // depth, as passed to the forward
+    // depth, as passed to the forward, and the forward's centre-depth moment
+    // (intersection mode only)
     const bool intersection_depth,
-    const bool composite_depth,
-    const torch::Tensor &render_center_depth // [C, image_height, image_width, 1] or [0, ...]
+    const bool replace_depth_channel,
+    const at::optional<torch::Tensor> &center_depth_moment // [C, image_height, image_width, 1]
 ) {
 
     GSPLAT_CHECK_INPUT(colors);
     uint32_t COLOR_DIM = colors.size(-1);
     TORCH_CHECK(
-        intersection_depth || !composite_depth,
-        "composite_depth needs intersection_depth"
+        intersection_depth || !replace_depth_channel,
+        "replace_depth_channel needs intersection_depth"
     );
 
 #define __GS__CALL_(N)                                                         \
@@ -927,8 +935,8 @@ rasterize_to_pixels_bwd_2dgs_tensor(
             v_render_median,                                                   \
             absgrad,                                                           \
             intersection_depth,                                                \
-            composite_depth,                                                   \
-            render_center_depth                                                \
+            replace_depth_channel,                                             \
+            center_depth_moment                                                \
         );
 
     switch (COLOR_DIM) {

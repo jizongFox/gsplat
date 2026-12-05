@@ -67,8 +67,8 @@ template <typename S> inline __device__ S surfel_next_T(const S T, const S alpha
 // (rasterize_to_pixels_2dgs moves the depth there): the distortion always
 // reads it, and so does the median in the centre mode. With INTERSECTION the
 // median takes the hit depth (surfel_hit_depth), surfels without a usable one
-// are skipped, and with `composite` the hit depth replaces the last channel in
-// the composited colours.
+// are skipped, and with replace_depth_channel the hit depth replaces the last
+// channel in the composited colours.
 
 // Camera Z the intersection mode blends. Where the intersection weight gave
 // alpha (weight_3d), the ray-splat hit: row M_w of the ray transform maps the
@@ -91,7 +91,7 @@ inline __device__ bool surfel_hit_depth(
 // weight appears in both the colour and the distortion sums, and leaving it
 // to the compiler lets it fuse one and reuse the other differently per
 // kernel. The kernels sharing this step therefore agree bit for bit.
-// composite and z_hit are read in the intersection mode only.
+// replace_depth_channel and z_hit are read in the intersection mode only.
 template <uint32_t COLOR_DIM, typename S, bool INTERSECTION>
 inline __device__ void surfel_blend(
     const S alpha,
@@ -106,14 +106,16 @@ inline __device__ void surfel_blend(
     S &median_depth,
     uint32_t &median_idx,
     const uint32_t isect_idx,
-    const bool composite,
+    const bool replace_depth_channel,
     const S z_hit
 ) {
     const S vis = __fmul_rn(T, alpha);
 #pragma unroll
     for (uint32_t k = 0; k < COLOR_DIM; ++k) {
         const S ck =
-            (INTERSECTION && k == COLOR_DIM - 1 && composite) ? z_hit : c[k];
+            (INTERSECTION && k == COLOR_DIM - 1 && replace_depth_channel)
+                ? z_hit
+                : c[k];
         pix_out[k] = __fmaf_rn(vis, ck, pix_out[k]);
     }
 #pragma unroll
@@ -141,8 +143,8 @@ inline __device__ void surfel_blend(
 
 // Outputs of a pixel no surfel reaches (a masked-out tile): the background
 // colour (0 without backgrounds), alpha 0, normal 0, distortion 0, median depth
-// 0, centre-depth moment 0 (when kept), last_ids 0 and median_ids 0, the values
-// an unmasked empty pixel gets.
+// 0, centre-depth moment 0 (intersection mode), last_ids 0 and median_ids 0,
+// the values an unmasked empty pixel gets.
 template <uint32_t COLOR_DIM, typename S>
 inline __device__ void write_empty_surfel_pixel(
     const int32_t pix_id,
@@ -152,7 +154,7 @@ inline __device__ void write_empty_surfel_pixel(
     S *__restrict__ render_normals,
     S *__restrict__ render_distort,
     S *__restrict__ render_median,
-    S *__restrict__ render_center_depth,
+    S *__restrict__ center_depth_moment,
     int32_t *__restrict__ last_ids,
     int32_t *__restrict__ median_ids
 ) {
@@ -168,8 +170,8 @@ inline __device__ void write_empty_surfel_pixel(
         render_distort[pix_id] = 0.0f;
     }
     render_median[pix_id] = 0.0f;
-    if (render_center_depth != nullptr) {
-        render_center_depth[pix_id] = 0.0f;
+    if (center_depth_moment != nullptr) {
+        center_depth_moment[pix_id] = 0.0f;
     }
     last_ids[pix_id] = 0;
     median_ids[pix_id] = 0;

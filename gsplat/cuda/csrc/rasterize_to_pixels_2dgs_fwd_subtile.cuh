@@ -228,13 +228,13 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
         const uint32_t tile_height,
         const int32_t *__restrict__ tile_offsets,
         const int32_t *__restrict__ flatten_ids,
-        const bool composite,
+        const bool replace_depth_channel,
         S *__restrict__ render_colors,
         S *__restrict__ render_alphas,
         S *__restrict__ render_normals,
         S *__restrict__ render_distort,
         S *__restrict__ render_median,
-        S *__restrict__ render_center_depth,
+        S *__restrict__ center_depth_moment,
         int32_t *__restrict__ last_ids,
         int32_t *__restrict__ median_ids
     ) {
@@ -261,8 +261,8 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
         render_distort += camera_id * pixels;
     }
     render_median += camera_id * pixels;
-    if (render_center_depth != nullptr) {
-        render_center_depth += camera_id * pixels;
+    if constexpr (INTERSECTION) {
+        center_depth_moment += camera_id * pixels;
     }
     last_ids += camera_id * pixels;
     median_ids += camera_id * pixels;
@@ -285,7 +285,7 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
         if (inside) {
             write_empty_surfel_pixel<COLOR_DIM, S>(
                 pix_id, backgrounds, render_colors, render_alphas, render_normals,
-                render_distort, render_median, render_center_depth, last_ids,
+                render_distort, render_median, center_depth_moment, last_ids,
                 median_ids
             );
         }
@@ -375,7 +375,8 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
             surfel_blend<COLOR_DIM, S, INTERSECTION>(
                 alpha, T, colors + g * COLOR_DIM, normals + g * 3, pix_out,
                 normal_out, render_distort != nullptr, distort, accum_vis_depth,
-                median_depth, median_idx, batch_start + t, composite, z_hit
+                median_depth, median_idx, batch_start + t, replace_depth_channel,
+                z_hit
             );
             cur_idx = batch_start + t;
             T = next_T;
@@ -399,8 +400,8 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
             render_distort[pix_id] = distort;
         }
         render_median[pix_id] = median_depth;
-        if (render_center_depth != nullptr) {
-            render_center_depth[pix_id] = accum_vis_depth;
+        if constexpr (INTERSECTION) {
+            center_depth_moment[pix_id] = accum_vis_depth;
         }
         median_ids[pix_id] = static_cast<int32_t>(median_idx);
     }
@@ -422,13 +423,13 @@ void launch_rasterize_to_pixels_fwd_2dgs_subtile(
     const torch::Tensor &tile_offsets, // [C, tile_height, tile_width]
     const torch::Tensor &flatten_ids,  // [n_isects]
     const bool intersection, // kernel instantiation (raster_alpha_2dgs.cuh)
-    const bool composite,
+    const bool replace_depth_channel,
     torch::Tensor &renders,
     torch::Tensor &alphas,
     torch::Tensor &render_normals,
     torch::Tensor &render_distort,
     torch::Tensor &render_median,
-    float *render_center_depth, // [C, image_height, image_width, 1] or nullptr
+    torch::Tensor &center_depth_moment, // [C, image_height, image_width, 1], undefined in the centre mode
     torch::Tensor &last_ids,
     torch::Tensor &median_ids,
     const cudaStream_t stream
@@ -463,13 +464,13 @@ void launch_rasterize_to_pixels_fwd_2dgs_subtile(
             tile_height,
             tile_offsets.data_ptr<int32_t>(),
             flatten_ids.data_ptr<int32_t>(),
-            composite,
+            replace_depth_channel,
             renders.data_ptr<float>(),
             alphas.data_ptr<float>(),
             render_normals.data_ptr<float>(),
             render_distort.data_ptr<float>(),
             render_median.data_ptr<float>(),
-            render_center_depth,
+            intersection ? center_depth_moment.data_ptr<float>() : nullptr,
             last_ids.data_ptr<int32_t>(),
             median_ids.data_ptr<int32_t>()
         );
