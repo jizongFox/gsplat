@@ -917,3 +917,36 @@ def test_sh(test_data, sh_degree: int):
     torch.testing.assert_close(v_coeffs, _v_coeffs, rtol=1e-4, atol=1e-4)
     if sh_degree > 0:
         torch.testing.assert_close(v_dirs, _v_dirs, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_isect_depth_keys():
+    from gsplat.cuda._wrapper import isect_tiles
+
+    # Each sort key holds the (camera, tile) id above the depth's float bits.
+    torch.manual_seed(0)
+    C, N, width, height, tile_size = 2, 256, 64, 48, 16
+    tile_width = math.ceil(width / tile_size)
+    tile_height = math.ceil(height / tile_size)
+    # Half-pixel means keep tile boundaries away from rounding in either precision.
+    means2d = torch.randint(0, width, (C, N, 2), device=device).float() + 0.5
+    radii = torch.randint(1, 20, (C, N), device=device, dtype=torch.int32)
+    depths = torch.rand(C, N, device=device) + 0.1
+    expected = isect_tiles(means2d, radii, depths, tile_size, tile_width, tile_height)
+
+    # Double depths sort by their value, not by the low half of their bits.
+    actual = isect_tiles(
+        means2d.double(), radii, depths.double(), tile_size, tile_width, tile_height
+    )
+    for a, b in zip(actual, expected):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+    # A negative depth leaves the (camera, tile) bits of its keys intact.
+    depths[0, 0] = -1.0
+    _, isect_ids, _ = isect_tiles(
+        means2d, radii, depths, tile_size, tile_width, tile_height
+    )
+    torch.testing.assert_close(
+        (isect_ids >> 32).sort().values, (expected[1] >> 32).sort().values
+    )
+
