@@ -1469,6 +1469,44 @@ def test_rasterization_2dgs_depth_channel_with_padded_features(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("render_mode", ["RGB+D", "RGB+ED"])
+def test_rasterization_2dgs_depth_modes_without_backgrounds(render_mode):
+    """backgrounds=None is a zero background in the RGB + depth modes too."""
+    from gsplat.rendering import rasterization_2dgs
+
+    scene = _tilted_surfel_scene()
+
+    def render(backgrounds):
+        leaves = [
+            scene[k].clone().requires_grad_()
+            for k in ("means", "quats", "scales", "opacities", "colors")
+        ]
+        outs = rasterization_2dgs(
+            *leaves,
+            scene["viewmats"],
+            scene["Ks"],
+            scene["width"],
+            scene["height"],
+            backgrounds=backgrounds,
+            render_mode=render_mode,
+        )
+        images = [o for o in outs[:6] if o is not None]
+        g = torch.Generator(device=device).manual_seed(0)
+        loss = sum(
+            (o * torch.rand(o.shape, generator=g, device=device)).sum()
+            for o in images
+        )
+        return [o.detach() for o in images], torch.autograd.grad(loss, leaves)
+
+    images_none, grads_none = render(None)
+    images_zero, grads_zero = render(torch.zeros((1, 3), device=device))
+    for a, b in zip(images_none, images_zero):
+        torch.testing.assert_close(a, b)
+    for a, b in zip(grads_none, grads_zero):
+        torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
 @pytest.mark.parametrize("depth_source", ["center", "intersection"])
 def test_rasterization_2dgs_depth_packed_matches_unpacked(test_data, depth_source):
     from gsplat.rendering import rasterization_2dgs
