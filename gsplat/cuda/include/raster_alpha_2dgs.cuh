@@ -15,9 +15,9 @@ namespace gsplat {
 // (u, v) frame (M_u, M_v, M_w: rows of the ray transform) and the screen-space
 // low-pass FILTER_INV_SQUARE |p - mean2d|^2; alpha is clamped to MAX_ALPHA.
 // s is the intersection in the (u, v) frame, whichever weight is used;
-// weight_3d tells whether it was the intersection (not the low-pass) weight.
-// Returns false where the surfel is skipped: a ray parallel to the splat
-// (ray_cross.z == 0), negative sigma, or alpha below ALPHA_THRESHOLD.
+// alpha_from_hit tells whether alpha came from the intersection weight (not
+// the low-pass). Returns false where the surfel is skipped: a ray parallel to
+// the splat (ray_cross.z == 0), negative sigma, or alpha below ALPHA_THRESHOLD.
 template <typename S>
 inline __device__ bool surfel_alpha(
     const vec3<S> xy_opac,
@@ -28,7 +28,7 @@ inline __device__ bool surfel_alpha(
     const S py,
     S &alpha,
     vec2<S> &s,
-    bool &weight_3d
+    bool &alpha_from_hit
 ) {
     // homogeneous planes of the pixel's ray in the splat's (u, v) frame; their
     // cross product is the intersection
@@ -47,7 +47,7 @@ inline __device__ bool surfel_alpha(
     const vec2<S> d = {xy_opac.x - px, xy_opac.y - py};
     const S gauss_weight_2d = FILTER_INV_SQUARE * (d.x * d.x + d.y * d.y);
     const S gauss_weight = min(gauss_weight_3d, gauss_weight_2d);
-    weight_3d = gauss_weight_3d <= gauss_weight_2d;
+    alpha_from_hit = gauss_weight_3d <= gauss_weight_2d;
     const S sigma = 0.5f * gauss_weight;
     alpha = min(MAX_ALPHA, xy_opac.z * __expf(-sigma));
     return !(sigma < 0.f || alpha < ALPHA_THRESHOLD);
@@ -68,22 +68,82 @@ template <typename S> inline __device__ S surfel_next_T(const S T, const S alpha
 // reads it, and so does the median in the centre mode. With INTERSECTION the
 // median takes the hit depth (surfel_hit_depth), surfels without a usable one
 // are skipped, and with replace_depth_channel the hit depth replaces the last
-// channel in the composited colours.
+// channel in the composited colours (is_hit_depth_channel). The depth rules of
+// the intersection mode are all here; the kernels only call these helpers.
 
 // Camera Z the intersection mode blends. Where the intersection weight gave
-// alpha (weight_3d), the ray-splat hit: row M_w of the ray transform maps the
-// splat point (s, 1) to the last homogeneous pixel coordinate, its camera Z.
-// Where the screen-space low-pass gave alpha (a splat seen edge-on or smaller
-// than a pixel), the ray can meet the splat plane far outside the splat, at an
-// arbitrary depth, so the centre's Z, M_w.z, is used instead, as in 2DGS.
-// False where it is no usable depth (not finite or not in front of the camera).
-// The roundings are explicit so that every kernel computes the same value.
+// alpha (alpha_from_hit), the ray-splat hit: row M_w of the ray transform maps
+// the splat point (s, 1) to the last homogeneous pixel coordinate, its camera
+// Z. Where the screen-space low-pass gave alpha (a splat seen edge-on or
+// smaller than a pixel), the ray can meet the splat plane far outside the
+// splat, at an arbitrary depth, so the centre's Z, M_w.z, is used instead, as
+// in 2DGS. False where it is no usable depth (not finite or not in front of the
+// camera). The roundings are explicit so that every kernel computes the same
+// value. Its gradient is surfel_hit_depth_vjp.
 template <typename S>
 inline __device__ bool surfel_hit_depth(
-    const vec2<S> s, const vec3<S> M_w, const bool weight_3d, S &z_hit
+    const vec2<S> s, const vec3<S> M_w, const bool alpha_from_hit, S &z_hit
 ) {
-    z_hit = weight_3d ? __fmaf_rn(s.x, M_w.x, __fmaf_rn(s.y, M_w.y, M_w.z)) : M_w.z;
+    z_hit = alpha_from_hit ? __fmaf_rn(s.x, M_w.x, __fmaf_rn(s.y, M_w.y, M_w.z))
+                           : M_w.z;
     return isfinite(z_hit) && z_hit > 0.f;
+}
+
+// Adds the gradient v_z_hit of surfel_hit_depth's z_hit to the gradients of the
+// intersection s and of the row M_w: s.x * M_w.x + s.y * M_w.y + M_w.z where
+// alpha came from the hit, M_w.z otherwise.
+template <typename S>
+inline __device__ void surfel_hit_depth_vjp(
+    const vec2<S> s,
+    const vec3<S> M_w,
+    const bool alpha_from_hit,
+    const S v_z_hit,
+    vec2<S> &v_s,
+    vec3<S> &v_M_w
+) {
+    if (alpha_from_hit) {
+        v_s.x += v_z_hit * M_w.x;
+        v_s.y += v_z_hit * M_w.y;
+        v_M_w += vec3<S>(v_z_hit * s.x, v_z_hit * s.y, v_z_hit);
+    } else {
+        v_M_w.z += v_z_hit;
+    }
+}
+
+// The per-pixel step of the forward kernels: alpha (surfel_alpha) and, in the
+// intersection mode, the depth to blend (surfel_hit_depth). False where the
+// surfel is skipped at this pixel.
+template <typename S, bool INTERSECTION>
+inline __device__ bool surfel_sample(
+    const vec3<S> xy_opac,
+    const vec3<S> M_u,
+    const vec3<S> M_v,
+    const vec3<S> M_w,
+    const S px,
+    const S py,
+    S &alpha,
+    S &z_hit
+) {
+    vec2<S> s;
+    bool alpha_from_hit;
+    if (!surfel_alpha<S>(xy_opac, M_u, M_v, M_w, px, py, alpha, s, alpha_from_hit)) {
+        return false;
+    }
+    z_hit = 0.f;
+    if constexpr (INTERSECTION) {
+        return surfel_hit_depth<S>(s, M_w, alpha_from_hit, z_hit);
+    }
+    return true;
+}
+
+// Whether colour channel k carries the hit depth instead of the surfel's value
+// in the composited colours: the last channel, with replace_depth_channel, in
+// the intersection mode. Constant per unrolled k.
+template <uint32_t COLOR_DIM, bool INTERSECTION>
+inline __device__ bool is_hit_depth_channel(
+    const uint32_t k, const bool replace_depth_channel
+) {
+    return INTERSECTION && k == COLOR_DIM - 1 && replace_depth_channel;
 }
 
 // One blending step for an accepted surfel: colours, normals, distortion and
@@ -113,7 +173,7 @@ inline __device__ void surfel_blend(
 #pragma unroll
     for (uint32_t k = 0; k < COLOR_DIM; ++k) {
         const S ck =
-            (INTERSECTION && k == COLOR_DIM - 1 && replace_depth_channel)
+            is_hit_depth_channel<COLOR_DIM, INTERSECTION>(k, replace_depth_channel)
                 ? z_hit
                 : c[k];
         pix_out[k] = __fmaf_rn(vis, ck, pix_out[k]);

@@ -272,23 +272,15 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
         uint32_t batch_size = min(block_size, range_end - batch_start);
         for (uint32_t t = 0; (t < batch_size) && !done; ++t) {
 
-            // the per-pixel weight and alpha (raster_alpha_2dgs.cuh): smaller of
-            // the ray-splat intersection and the screen-space low-pass
-            S alpha;
-            vec2<S> s;
-            bool weight_3d;
-            if (!surfel_alpha<S>(
+            // the per-pixel alpha (smaller of the ray-splat intersection and the
+            // screen-space low-pass weights) and the depth the intersection
+            // mode blends (raster_alpha_2dgs.cuh)
+            S alpha, z_hit;
+            if (!surfel_sample<S, INTERSECTION>(
                     xy_opacity_batch[t], M_u_batch[t], M_v_batch[t],
-                    M_w_batch[t], px, py, alpha, s, weight_3d
+                    M_w_batch[t], px, py, alpha, z_hit
                 )) {
                 continue;
-            }
-            // the depth the intersection mode blends (surfel_hit_depth)
-            S z_hit = 0.f;
-            if constexpr (INTERSECTION) {
-                if (!surfel_hit_depth<S>(s, M_w_batch[t], weight_3d, z_hit)) {
-                    continue;
-                }
             }
 
             const S next_T = surfel_next_T(T, alpha);

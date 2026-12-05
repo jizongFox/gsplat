@@ -305,6 +305,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
             S gauss_weight_3d;    // 3D gaussian weight (using the proper intersection of UV space), per pixel
             S gauss_weight_2d;    // 2D gaussian weight (using the projected 2D mean), per pixel    
             S gauss_weight;        // minimum of 3D and 2D gaussian weights, per pixel
+            bool alpha_from_hit;   // the 3D weight gave alpha (surfel_alpha), per pixel
 
             vec2<S> s;      // normalized point of intersection on the uv, per pixel
             vec2<S> d;      // screen-space offset from the pixel to means2d
@@ -346,6 +347,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                 // 2D gaussian weight using the projected 2D mean
                 gauss_weight_2d = FILTER_INV_SQUARE * (d.x * d.x + d.y * d.y);
                 gauss_weight = min(gauss_weight_3d, gauss_weight_2d);
+                alpha_from_hit = gauss_weight_3d <= gauss_weight_2d;
 
                 // visibility and alpha
                 const S sigma = 0.5f * gauss_weight;
@@ -359,9 +361,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                 // the forward's rule for the hit depth (surfel_hit_depth)
                 if constexpr (INTERSECTION) {
                     if (valid &&
-                        !surfel_hit_depth<S>(
-                            s, M_w, gauss_weight_3d <= gauss_weight_2d, z_hit
-                        )) {
+                        !surfel_hit_depth<S>(s, M_w, alpha_from_hit, z_hit)) {
                         valid = false;
                     }
                 }
@@ -374,8 +374,9 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
 
             // the per-pixel value the forward composited in channel k
             const auto surfel_value = [&](const uint32_t tt, const uint32_t k) {
-                return (INTERSECTION && k == COLOR_DIM - 1 &&
-                        replace_depth_channel)
+                return is_hit_depth_channel<COLOR_DIM, INTERSECTION>(
+                           k, replace_depth_channel
+                       )
                            ? z_hit
                            : rgbs_batch[tt * COLOR_DIM + k];
             };
@@ -445,8 +446,9 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                 const S fac = alpha * T;
                 GSPLAT_PRAGMA_UNROLL
                 for (uint32_t k = 0; k < COLOR_DIM; ++k) {
-                    if (INTERSECTION && k == COLOR_DIM - 1 &&
-                        replace_depth_channel) {
+                    if (is_hit_depth_channel<COLOR_DIM, INTERSECTION>(
+                            k, replace_depth_channel
+                        )) {
                         // the forward composited the hit depth here
                         v_z_hit += fac * v_render_c[k];
                     } else {
@@ -545,7 +547,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                     const S v_G = opac * v_alpha;
 
                     // case 1: in the forward pass, the proper ray-primitive intersection is used
-                    if (gauss_weight_3d <= gauss_weight_2d) {
+                    if (alpha_from_hit) {
 
                         // derivative of G_i w.r.t. ray-primitive intersection uv coordinates
                         v_s = {v_G * -vis * s.x, v_G * -vis * s.y};
@@ -568,18 +570,18 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                     v_opacity_local = vis * v_alpha;
                 }
 
-                // z_hit (surfel_hit_depth), whether or not alpha was clamped:
-                // s.x * M_w.x + s.y * M_w.y + M_w.z where the intersection
-                // weight gave alpha, else the centre depth M_w.z
+                // the gradient of z_hit, whether or not alpha was clamped
+                // (surfel_hit_depth_vjp); s then goes through the projective
+                // transform once, with alpha's part
                 if constexpr (INTERSECTION) {
-                    if (gauss_weight_3d <= gauss_weight_2d) {
-                        backward_s(
-                            {v_s.x + v_z_hit * M_w.x, v_s.y + v_z_hit * M_w.y}
-                        );
-                        v_M_w_local += vec3<S>(v_z_hit * s.x, v_z_hit * s.y, v_z_hit);
-                    } else {
-                        v_M_w_local.z += v_z_hit;
+                    vec3<S> v_M_w_hit = {0.f, 0.f, 0.f};
+                    surfel_hit_depth_vjp<S>(
+                        s, M_w, alpha_from_hit, v_z_hit, v_s, v_M_w_hit
+                    );
+                    if (alpha_from_hit) {
+                        backward_s(v_s); // sets v_M_u/v/w_local
                     }
+                    v_M_w_local += v_M_w_hit;
                 }
 
                 /**
