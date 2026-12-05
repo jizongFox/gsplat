@@ -37,7 +37,13 @@ This note describes Compact Box tile pruning for `rasterization_2dgs()`.
 
 ## 2DGS-specific robustness
 
-- CB derives a 2D conic approximation from each Gaussian's `ray_transforms`.
+- CB derives a 2D conic approximation from each Gaussian's `ray_transforms`:
+  the dual conic `S = M diag(1, 1, -1) M^T` gives the projected 1-sigma ellipse
+  exactly (its center is `means2d`), and `tau2` scales that ellipse about its
+  center. Under perspective this only approximates the projected
+  `sqrt(tau2)`-sigma circle, and the rasterizer's screen-space low-pass term is
+  not included. The derivation is in `docs/2DGS_TUTORIAL_CN.md` (sections 5.10
+  and 6.2).
 - If conic derivation is ill-conditioned, CB falls back to baseline coarse
   radius-box traversal for that Gaussian (no aggressive hard skip).
 
