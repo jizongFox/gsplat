@@ -2394,12 +2394,14 @@ def rasterize_to_pixels_2dgs(
             that pixel. Where the screen-space low-pass filter, not the surfel
             itself, sets the opacity (a surfel seen edge-on or smaller than a
             pixel), the ray can meet the plane far outside the surfel, so the
-            centre's camera Z is used instead, as in 2DGS. Tiles stay sorted by
-            centre depth in both modes, and the distortion always uses the
-            centre depths.
+            centre's camera Z (from `ray_transforms`) is used instead, as in
+            2DGS. Tiles stay sorted by centre depth in both modes, and the
+            distortion always uses the centre depths.
         depth_channel: Index of the channel of `colors` holding the centre
-            camera depth. None: `colors` carry no depth channel, and the centre
-            mode reads the last channel (the previous behaviour).
+            camera depth, which must be the surfel centre's camera Z (the
+            `depths` of the projection) for the intersection mode to be
+            consistent. None: `colors` carry no depth channel, and the centre
+            mode reads the last real channel.
 
     Returns:
         A tuple:
