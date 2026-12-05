@@ -4,7 +4,6 @@
 
 - 对应代码：`dev/dc` 分支，提交 `71c5908`。
 - 本文取代已删除的 `2DGS_Bounding_Box_Explanation`（英文，记号和部分结论已过时）及其 PDF 版 `gsplat/cuda/2dgs.pdf`。
-- Compact Box 的实现细节另见 `COMPACT_BOX_2DGS.md`、`COMPACT_BOX_SWEEP_CN.md`、`COMPACT_BOX_MATH.md`。
 - 文中的公式都用 float64 数值验证过；附录 C 有一个可以自己运行的小例子。
 - LaTeX 版（内容相同，带插图）：`2DGS_TUTORIAL_CN.tex`，编译好的 PDF 是 `2DGS_TUTORIAL_CN.pdf`；修改后在 `docs/` 下用 `latexmk -xelatex -outdir=tex_build 2DGS_TUTORIAL_CN.tex` 重新编译，并把 `tex_build/2DGS_TUTORIAL_CN.pdf` 复制回来。
 
@@ -553,7 +552,7 @@ rᵀ A r + 2 bᵀ r + γ = 0
 
   `tau2 ≤ 0` 表示 opacity < 1/255，这个 splat 在任何像素都不可见，整个跳过。
 - **椭圆**：`cb_derive_q_from_ray_transform` 按 5.10 节求出中心 `μ` 和 `Q = Σ⁻¹`，保留区域是 `(r − μ)ᵀ Q (r − μ) ≤ tau2`。如果推导中的分母接近 0（`|S_22|`、`|det A|` 或 `|κ|` 不超过 `1e-12`），或者 `Q` 不正定，就退回粗选的正方形范围。
-- **实现**：`compact_box_impl="rect_min"` 对每个 tile 求二次型在矩形上的最小值；`"sweep"`（默认）按行或按列扫描，直接求出每一条带覆盖的 tile 区间。细节见 `COMPACT_BOX_SWEEP_CN.md`、`COMPACT_BOX_MATH.md`。
+- **实现**：`compact_box_impl="rect_min"` 对每个 tile 求二次型在矩形上的最小值（`tile_intersects_cb`）；`"sweep"`（默认）按行或按列扫描，直接求出每一条带覆盖的 tile 区间（`isect_tiles.cu` 中的 `cb_emit_or_count_sweep`）。
 - **两处近似**：和 5.8 节一样，把 1σ 椭圆绕中心放大 `sqrt(tau2)` 倍，只是 `sqrt(tau2)`σ 圆投影的近似；另外它没有考虑光栅化中的屏幕空间低通项（7.2 节）。
 
 ---
