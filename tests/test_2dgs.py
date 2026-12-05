@@ -1329,11 +1329,53 @@ def test_rasterization_2dgs_center_depth_unchanged():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
 @pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("forward", ["pixel", "subtile"])
+def test_rasterization_2dgs_intersection_depth_edge_on_splat(packed, forward):
+    """A splat seen almost edge-on gets its opacity from the screen-space
+    low-pass filter, and the pixel rays meet its plane far outside the splat,
+    some behind the camera. There the intersection mode blends the centre
+    depth, as 2DGS does: every depth stays within the splat's support, and the
+    opacities are those of the centre mode (no hit is skipped)."""
+    theta = math.radians(89.8)  # normal (sin, 0, cos): |cos(normal, ray)| ~ 0.004
+    scales = (0.3, 0.2)
+    scene = dict(
+        means=torch.tensor([[0.0, 0.02, 3.0]], device=device),
+        quats=torch.tensor(
+            [[math.cos(theta / 2), 0.0, math.sin(theta / 2), 0.0]], device=device
+        ),
+        scales=torch.tensor([[*scales, 1.0]], device=device),
+        opacities=torch.tensor([0.9], device=device),
+        colors=torch.tensor([[0.2, 0.5, 0.7]], device=device),
+        viewmats=torch.eye(4, device=device)[None],
+        Ks=torch.tensor(
+            [[60.0, 0.0, 32.0], [0.0, 60.0, 24.0], [0.0, 0.0, 1.0]], device=device
+        )[None],
+        width=64,
+        height=48,
+    )
+    kw = dict(packed=packed, rasterize_forward=forward)
+    colors_i, alphas_i, *_, median_i, _ = _render_tilted(
+        scene, "RGB+ED", "intersection", **kw
+    )
+    colors_c, alphas_c, *_ = _render_tilted(scene, "RGB+ED", "center", **kw)
+    covered = alphas_c[0, ..., 0] > 0
+    assert int(covered.sum()) > 10
+    torch.testing.assert_close(alphas_i, alphas_c)
+    torch.testing.assert_close(colors_i[..., :3], colors_c[..., :3])
+    # z_hit - z_c = s.x M_w.x + s.y M_w.y with |M_w.x| <= s_u, |M_w.y| <= s_v,
+    # and alpha >= 1/255 bounds |s| by sqrt(2 ln(255 opacity)) < 3.4
+    bound = 3.4 * math.hypot(*scales)
+    for depth in (colors_i[0, ..., -1], median_i[0, ..., 0]):
+        assert float((depth[covered] - 3.0).abs().max()) <= bound
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("packed", [False, True])
 def test_rasterization_2dgs_intersection_depth_grad_finite_difference(packed):
     """ED, D and the median of one splat over pixels it covers well (the
     contributor and the median stay the same under the perturbation), with
     respect to the splat and the intrinsics. The hit depth depends on fx, fy,
-    cx, cy only through (u, v): the third row of KWH does not involve K."""
+    cx, cy only through (u, v): row M_w of the ray transform does not involve K."""
     scene = _tilted_surfel_scene()
     with torch.no_grad():
         _, alphas, *_ = _render_tilted(scene, "RGB+ED", "intersection")

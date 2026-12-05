@@ -276,16 +276,17 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
             // the ray-splat intersection and the screen-space low-pass
             S alpha;
             vec2<S> s;
+            bool weight_3d;
             if (!surfel_alpha<S>(
                     xy_opacity_batch[t], M_u_batch[t], M_v_batch[t],
-                    M_w_batch[t], px, py, alpha, s
+                    M_w_batch[t], px, py, alpha, s, weight_3d
                 )) {
                 continue;
             }
-            // the ray-splat hit depth, whichever weight gave alpha
+            // the depth the intersection mode blends (surfel_hit_depth)
             S z_hit = 0.f;
             if (depth_cfg.intersection &&
-                !surfel_hit_depth<S>(s, M_w_batch[t], z_hit)) {
+                !surfel_hit_depth<S>(s, M_w_batch[t], weight_3d, z_hit)) {
                 continue;
             }
 

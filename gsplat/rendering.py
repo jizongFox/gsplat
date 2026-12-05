@@ -1135,9 +1135,12 @@ def rasterization_2dgs(
             the splat centre's camera Z. "intersection" is the camera Z where the
             pixel's ray hits the splat plane: "D" is sum(T_i alpha_i z_hit_i),
             "ED" that over the accumulated opacity, and the median the hit depth
-            of the splat that brings the accumulated opacity over 0.5. Tiles are
-            sorted by centre depth in both modes, and `distloss` uses centre
-            depths. `depth_mode` still picks the depth for the depth normals.
+            of the splat that brings the accumulated opacity over 0.5. Where the
+            screen-space low-pass filter sets a splat's opacity (seen edge-on or
+            smaller than a pixel), z_hit is the splat centre's camera Z, as in
+            2DGS. Tiles are sorted by centre depth in both modes, and `distloss`
+            uses centre depths. `depth_mode` still picks the depth for the depth
+            normals.
 
     Returns:
         A tuple:

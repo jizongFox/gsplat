@@ -363,7 +363,9 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                 }
                 // the forward's rule for the hit depth (surfel_hit_depth)
                 if (valid && depth_cfg.intersection &&
-                    !surfel_hit_depth<S>(s, M_w, z_hit)) {
+                    !surfel_hit_depth<S>(
+                        s, M_w, gauss_weight_3d <= gauss_weight_2d, z_hit
+                    )) {
                     valid = false;
                 }
             }
@@ -546,13 +548,18 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                     v_opacity_local = vis * v_alpha;
                 }
 
-                // z_hit = s.x * M_w.x + s.y * M_w.y + M_w.z, whichever weight
-                // gave alpha and whether alpha was clamped
+                // z_hit (surfel_hit_depth), whether or not alpha was clamped:
+                // s.x * M_w.x + s.y * M_w.y + M_w.z where the intersection
+                // weight gave alpha, else the centre depth M_w.z
                 if (depth_cfg.intersection) {
-                    v_s.x += v_z_hit * M_w.x;
-                    v_s.y += v_z_hit * M_w.y;
-                    v_M_w_direct = {v_z_hit * s.x, v_z_hit * s.y, v_z_hit};
-                    through_s = true;
+                    if (gauss_weight_3d <= gauss_weight_2d) {
+                        v_s.x += v_z_hit * M_w.x;
+                        v_s.y += v_z_hit * M_w.y;
+                        v_M_w_direct = {v_z_hit * s.x, v_z_hit * s.y, v_z_hit};
+                        through_s = true;
+                    } else {
+                        v_M_w_direct = {0.f, 0.f, v_z_hit};
+                    }
                 }
 
                 if (through_s) {
@@ -570,11 +577,12 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                     v_M_u_local = {-v_h_u.x, -v_h_u.y, -v_h_u.z};
                     v_M_v_local = {-v_h_v.x, -v_h_v.y, -v_h_v.z};
                     v_M_w_local = {
-                        px * v_h_u.x + py * v_h_v.x + v_M_w_direct.x,
-                        px * v_h_u.y + py * v_h_v.y + v_M_w_direct.y,
-                        px * v_h_u.z + py * v_h_v.z + v_M_w_direct.z
+                        px * v_h_u.x + py * v_h_v.x,
+                        px * v_h_u.y + py * v_h_v.y,
+                        px * v_h_u.z + py * v_h_v.z
                     };
                 }
+                v_M_w_local += v_M_w_direct;
 
                 /**
                  * Update the cumulative "later" gaussian contributions, used in derivatives of render with respect to alphas

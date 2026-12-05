@@ -14,7 +14,8 @@ namespace gsplat {
 // The weight is the smaller of the ray-splat intersection |s|^2 in the splat's
 // (u, v) frame (M_u, M_v, M_w: rows of the ray transform) and the screen-space
 // low-pass FILTER_INV_SQUARE |p - mean2d|^2; alpha is clamped to MAX_ALPHA.
-// s is the intersection in the (u, v) frame, whichever weight is used.
+// s is the intersection in the (u, v) frame, whichever weight is used;
+// weight_3d tells whether it was the intersection (not the low-pass) weight.
 // Returns false where the surfel is skipped: a ray parallel to the splat
 // (ray_cross.z == 0), negative sigma, or alpha below ALPHA_THRESHOLD.
 template <typename S>
@@ -26,7 +27,8 @@ inline __device__ bool surfel_alpha(
     const S px,
     const S py,
     S &alpha,
-    vec2<S> &s
+    vec2<S> &s,
+    bool &weight_3d
 ) {
     // homogeneous planes of the pixel's ray in the splat's (u, v) frame; their
     // cross product is the intersection
@@ -45,6 +47,7 @@ inline __device__ bool surfel_alpha(
     const vec2<S> d = {xy_opac.x - px, xy_opac.y - py};
     const S gauss_weight_2d = FILTER_INV_SQUARE * (d.x * d.x + d.y * d.y);
     const S gauss_weight = min(gauss_weight_3d, gauss_weight_2d);
+    weight_3d = gauss_weight_3d <= gauss_weight_2d;
     const S sigma = 0.5f * gauss_weight;
     alpha = min(MAX_ALPHA, xy_opac.z * __expf(-sigma));
     return !(sigma < 0.f || alpha < ALPHA_THRESHOLD);
@@ -69,13 +72,19 @@ struct SurfelDepth {
     bool composite;
 };
 
-// Camera Z of the ray-splat hit. Row M_w of the ray transform maps the splat
-// point (s, 1) to the last homogeneous pixel coordinate, its camera Z. False
-// where it is no usable depth (not finite or not in front of the camera).
+// Camera Z the intersection mode blends. Where the intersection weight gave
+// alpha (weight_3d), the ray-splat hit: row M_w of the ray transform maps the
+// splat point (s, 1) to the last homogeneous pixel coordinate, its camera Z.
+// Where the screen-space low-pass gave alpha (a splat seen edge-on or smaller
+// than a pixel), the ray can meet the splat plane far outside the splat, at an
+// arbitrary depth, so the centre's Z, M_w.z, is used instead, as in 2DGS.
+// False where it is no usable depth (not finite or not in front of the camera).
 // The roundings are explicit so that every kernel computes the same value.
 template <typename S>
-inline __device__ bool surfel_hit_depth(const vec2<S> s, const vec3<S> M_w, S &z_hit) {
-    z_hit = __fmaf_rn(s.x, M_w.x, __fmaf_rn(s.y, M_w.y, M_w.z));
+inline __device__ bool surfel_hit_depth(
+    const vec2<S> s, const vec3<S> M_w, const bool weight_3d, S &z_hit
+) {
+    z_hit = weight_3d ? __fmaf_rn(s.x, M_w.x, __fmaf_rn(s.y, M_w.y, M_w.z)) : M_w.z;
     return isfinite(z_hit) && z_hit > 0.f;
 }
 

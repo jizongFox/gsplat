@@ -353,15 +353,16 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
             // the default kernel's per-pixel step (raster_alpha_2dgs.cuh)
             S alpha;
             vec2<S> s;
+            bool weight_3d;
             if (!surfel_alpha<S>(
                     xy_opacity_batch[t], M_u_batch[t], M_v_batch[t],
-                    M_w_batch[t], px, py, alpha, s
+                    M_w_batch[t], px, py, alpha, s, weight_3d
                 )) {
                 continue;
             }
             S z_hit = 0.f;
             if (depth_cfg.intersection &&
-                !surfel_hit_depth<S>(s, M_w_batch[t], z_hit)) {
+                !surfel_hit_depth<S>(s, M_w_batch[t], weight_3d, z_hit)) {
                 continue;
             }
             const S next_T = surfel_next_T(T, alpha);
