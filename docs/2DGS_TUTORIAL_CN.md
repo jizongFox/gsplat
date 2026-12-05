@@ -77,21 +77,32 @@ rasterization_2dgs(means, quats, scales, opacities, colors, viewmats, Ks, width,
 |---|---|---|
 | `(u, v)` | splat 切平面上的局部坐标，单位是 σ | — |
 | `q = (u, v, 1)ᵀ` | 上面的齐次坐标 | — |
-| `(x, y)` | 像素坐标；第 i 行第 j 列像素的中心是 `(j + 0.5, i + 0.5)` | `px`、`py` |
+| `(x, y)`，`p = (x, y, 1)ᵀ` | 屏幕（像素）坐标及其齐次坐标 | — |
+| `(px, py)` | 像素中心：第 i 行第 j 列像素的中心是 `(j + 0.5, i + 0.5)` | `px`、`py` |
 | `R`、`t` | 相机的 world-to-camera 旋转、平移 | `viewmats[:3, :3]`、`viewmats[:3, 3]` |
 | `K` | 内参 `[[fx, 0, cx], [0, fy, cy], [0, 0, 1]]` | `Ks` |
 | `t_u`、`t_v`、`t_w` | splat 的两个切向量和法向（世界系，单位向量） | `quat_to_rotmat(quat)` 的三列 |
+| `R_splat = [t_u \| t_v \| t_w]` | splat 自身的旋转矩阵 | `quat_to_rotmat(quat)` |
 | `s_u`、`s_v` | 两个切向的尺度 | `scales[0]`、`scales[1]`（`scales[2]` 不使用） |
 | `p_k` | splat 中心（世界系） | `means` |
 | `mean_c = R p_k + t` | splat 中心（相机系）；`mean_c.z` 是中心深度 | `mean_c`；输出 `depths` |
 | `M` | 射线变换（3×3） | `ray_transform`；输出 `ray_transforms` |
 | `M_u`、`M_v`、`M_w` | `M` 的三行 | 同名 |
 | `d = (1, 1, −1)`，`C = diag(d)` | 单位圆用到的对角矩阵 | `dual_conic_diag` |
-| `S = M C Mᵀ` | 屏幕椭圆的对偶二次曲线，元素记作 `S_ij` | `S_22` 等 |
+| `S = M C Mᵀ` | 由 `M` 算出的 3×3 对称矩阵，元素记作 `S_ij`（5.2 节定义）；几何上是屏幕椭圆的对偶二次曲线（5.5 节） | `S_22` 等 |
+| `r = (x, y)` | 屏幕上的点（不带齐次分量） | — |
 | `c = (x_c, y_c)` | 屏幕椭圆的中心 | `mean2d`；输出 `means2d` |
-| `Σ` | 屏幕椭圆的 2×2 “协方差”（本文引入；代码只算了它的对角线） | `half_extend` |
+| `Σ` | 屏幕椭圆的 2×2 “协方差”（5.9 节定义；代码只算了它的对角线） | `half_extend` |
+| `ρ`，`ρ² = u² + v²` | splat 平面上到 splat 中心的距离（σ 单位） | — |
 
-文中 `·` 表示点积或矩阵乘法，`×` 表示叉积，`ᵀ` 表示转置。`M[i][j]` 指第 i 行第 j 列，和数学、PyTorch 的习惯一致；注意它和 GLM 里 `m[i][j]`（第 i 列第 j 行）正好相反，见附录 A。
+其他写法：
+
+- `·` 表示点积或矩阵乘法，`×` 表示叉积，`ᵀ` 表示转置。
+- `M[i][j]` 指第 i 行第 j 列，和数学、PyTorch 的习惯一致；注意它和 GLM 里 `m[i][j]`（第 i 列第 j 行）正好相反，见附录 A。
+- `M_u[k]` 指行向量 `M_u` 的第 k 个分量（k = 0, 1, 2），即 `M[0][k]`；`M_v[k]`、`M_w[k]` 同理。
+- `v.x`、`v.y`、`v.z` 指向量 `v` 的分量；相机系中 `v.z` 就是深度。
+- `1σ`、`3σ` 中的 σ 是标准差，即 `(u, v)` 坐标的单位长度。
+- 张量形状里的 `C`、`N`、`nnz`、`H`、`W`、`D` 分别是相机数、splat 数、packed 模式的条目数、图像高、图像宽、颜色通道数；形状里的 `C` 和矩阵 `C = diag(d)` 无关。
 
 ---
 
@@ -122,7 +133,7 @@ q_cam = u · R s_u t_u + v · R s_v t_v + mean_c
       = uv_to_cam · (u, v, 1)ᵀ,        uv_to_cam = [R s_u t_u | R s_v t_v | R p_k + t]
 ```
 
-再乘以 `K`，得到像素的齐次坐标：
+再乘以 `K`，得到像素的齐次坐标（`z = q_cam.z` 是这个点在相机系的深度）：
 
 ```text
 (x·z, y·z, z)ᵀ = K · q_cam = M · (u, v, 1)ᵀ
@@ -184,8 +195,8 @@ CUDA kernel 里用 `g * 9 + 0..2` 读 `M_u`，`g * 9 + 3..5` 读 `M_v`，`g * 9 
 满足下面任一条件时 `radii = 0`，这个 (相机, splat) 对在后续步骤中被跳过：
 
 - `mean_c.z` 不在 `[near_plane, far_plane]` 内；
-- `S_22 == 0`（见 5.6 节）；
-- `radius <= radius_clip`；
+- `S_22 == 0`（`S_22` 是 5.2 节定义的一个量，等于 0 表示投影无界，见 5.6 节）；
+- `radius <= radius_clip`（`radius` 是投影的像素半径，见 5.8 节）；
 - 包围盒 `[means2d ± radius]` 完全在图像外。
 
 非 packed 模式下，被剔除条目的 `means2d`、`ray_transforms`、`normals` 不会被写入，内容是未初始化的内存（`depths` 初始化为 0）。只应读取 `radii > 0` 的条目。
@@ -232,7 +243,7 @@ x = (M_u · q) / (M_w · q) = (0.5 u + 1) / 2
 x = a      ⇔      M_u · q = a · (M_w · q)      ⇔      (M_u − a·M_w) · q = 0
 ```
 
-记 `m = M_u − a·M_w`（一个 3 维向量），上式就是 splat 平面上的一条直线：
+记 `m = M_u − a·M_w = (m₀, m₁, m₂)`（一个 3 维向量），上式就是 splat 平面上的一条直线：
 
 ```text
 m₀·u + m₁·v + m₂ = 0
@@ -258,32 +269,40 @@ m₀² + m₁² − m₂² = 0      ⇔      Σ_k d_k · m_k² = 0,      d = (1,
 S_ij = Σ_k d_k · M_i[k] · M_j[k] = M_i[0]·M_j[0] + M_i[1]·M_j[1] − M_i[2]·M_j[2]
 ```
 
-下标 `i, j = 0, 1, 2` 分别对应 `M_u`、`M_v`、`M_w`。代码写作 `sum(dual_conic_diag * M_i * M_j)`：GLM 里 `vec3 * vec3` 是逐元素相乘，`sum` 再把三个分量加起来。
+下标 `i, j = 0, 1, 2` 分别对应 `M_u`、`M_v`、`M_w`（即 `M_0 = M_u`、`M_1 = M_v`、`M_2 = M_w`）。代码写作 `sum(dual_conic_diag * M_i * M_j)`：GLM 里 `vec3 * vec3` 是逐元素相乘，`sum` 再把三个分量加起来。
+
+**矩阵 `S`**：把 9 个 `S_ij`（i, j = 0, 1, 2）排成一个 3×3 对称矩阵，记作 `S`。逐项展开 `M C Mᵀ`（`C = diag(1, 1, −1)`）的第 (i, j) 个元素，正好是上面的 `S_ij`，所以
+
+```text
+S = M C Mᵀ
+```
+
+后面用到的都是它的元素：竖直切线用 `S_00`、`S_02`、`S_22`，水平切线用 `S_11`、`S_12`、`S_22`，交叉项 `S_01` 只在 5.9 节出现。`S` 的几何意义见 5.5 节。
 
 用 5.1 的例子检查：`S_00 = 0.5² + 0² − 1² = −0.75`，`S_02 = 0.5·0 + 0·0 − 1·2 = −2`，`S_22 = 0² + 0² − 2² = −4`。方程是 `−0.75 + 4a − 4a² = 0`，两个根正是 0.25 和 0.75。
 
 ### 5.3 韦达定理：不解方程，直接得到中心和半宽
 
-一元二次方程 `A a² + B a + C = 0`（`A ≠ 0`）的两个根 `a₁`、`a₂` 满足
+一元二次方程 `e₂ a² + e₁ a + e₀ = 0`（`e₂ ≠ 0`）的两个根 `a₁`、`a₂` 满足
 
 ```text
-a₁ + a₂ = −B / A,        a₁ · a₂ = C / A
+a₁ + a₂ = −e₁ / e₂,        a₁ · a₂ = e₀ / e₂
 ```
 
-证明：有两个根时，`A a² + B a + C = A (a − a₁)(a − a₂) = A a² − A (a₁ + a₂) a + A a₁ a₂`，比较一次项和常数项的系数即可。由此还能得到两根距离的一半：
+证明：有两个根时，`e₂ a² + e₁ a + e₀ = e₂ (a − a₁)(a − a₂) = e₂ a² − e₂ (a₁ + a₂) a + e₂ a₁ a₂`，比较一次项和常数项的系数即可。由此还能得到两根距离的一半：
 
 ```text
 ((a₁ − a₂) / 2)² = ((a₁ + a₂) / 2)² − a₁ · a₂
 ```
 
-5.2 的方程按次数排好是 `S_22·a² − 2S_02·a + S_00 = 0`，即 `A = S_22`、`B = −2S_02`、`C = S_00`。它的两个根是椭圆左、右两条竖直切线的位置。椭圆关于中心对称，所以：
+5.2 的方程按次数排好是 `S_22·a² − 2S_02·a + S_00 = 0`，即 `e₂ = S_22`、`e₁ = −2S_02`、`e₀ = S_00`。它的两个根是椭圆左、右两条竖直切线的位置。椭圆关于中心对称，所以：
 
 ```text
 中心：        x_c = (a₁ + a₂) / 2 = S_02 / S_22
 半宽的平方：  ((a₁ − a₂) / 2)² = x_c² − S_00 / S_22
 ```
 
-y 方向用水平线 `y = b`，把 `M_u` 换成 `M_v` 即可：
+y 方向用水平线 `y = a`，把 `M_u` 换成 `M_v` 即可（方程变成 `S_22·a² − 2S_12·a + S_11 = 0`）：
 
 ```text
 y_c = S_12 / S_22,        半高的平方 = y_c² − S_11 / S_22
@@ -295,7 +314,7 @@ y_c = S_12 / S_22,        半高的平方 = y_c² − S_11 / S_22
 
 ### 5.4 对应的代码
 
-`fully_fused_projection_2dgs_fwd.cu`（有删减）：
+`fully_fused_projection_2dgs_fwd.cu`（有删减）。变量和上面各量的对应关系：`dual_conic_diag` 是 `d`；`S_22` 就是 5.2 节矩阵 `S` 的元素 `S_22`；`f = d / S_22`，所以 `sum(f * M_i * M_j) = S_ij / S_22`。
 
 ```cpp
 const vec3<T> dual_conic_diag = vec3<T>(1.0f, 1.0f, -1.0f);
@@ -309,11 +328,11 @@ const vec2<T> half_extend = mean2d * mean2d - S_00_11_over_S_22;          // 半
 const T radius = 3.f * sqrt(max(1e-4, max(half_extend.x, half_extend.y)));
 ```
 
-注意 `half_extend` 存的是**平方**。
+注意 `half_extend` 存的是**平方**；`radius` 里的 3 倍见 5.8 节。
 
-### 5.5 矩阵形式：对偶二次曲线 S
+### 5.5 S 的几何意义：对偶二次曲线
 
-把“竖直线”推广到任意屏幕直线 `l = (l₀, l₁, l₂)`，它表示 `l₀·x + l₁·y + l₂ = 0`。屏幕点 `p ∝ M q`，所以
+5.2 节只用了竖直线。把它推广到任意屏幕直线 `l = (l₀, l₁, l₂)`，它表示 `l₀·x + l₁·y + l₂ = 0`。屏幕点 `p ∝ M q`，所以
 
 ```text
 lᵀ (M q) = (Mᵀ l)ᵀ q
@@ -376,7 +395,7 @@ tile 求交时用的是以 `means2d` 为中心、半边长为 `radius` 的正方
 
 1. **取较大的一个，得到正方形**：它包住了 1σ 椭圆放大 3 倍后的轴对齐包围盒，但没有利用椭圆的方向。
 2. **“1σ 椭圆绕中心放大 3 倍”不等于“3σ 圆的投影”**：透视下，3σ 圆的投影不是 1σ 椭圆的等比放大，近处一侧会大出更多。以 5.7 的例子来说，3σ 圆上的最小深度是 `2 − 3 × 0.866 = −0.60 < 0`，3σ 圆已经跨到相机后方了。对远处的小 splat，这个近似很好。
-3. **在 3σ 处截断**：像素被跳过的条件是 `opacity · exp(−r²/2) < 1/255`。opacity 接近 1 时，splat 最远能影响到 `r = sqrt(2 ln 255) ≈ 3.33σ`，所以 3σ 的包围盒会切掉 3σ 到 3.33σ 之间很弱的一圈（3DGS 也一样）。
+3. **在 3σ 处截断**：像素被跳过的条件是 `opacity · exp(−ρ²/2) < 1/255`（`ρ` 是交点到 splat 中心的距离，见第 2 节）。opacity 接近 1 时，splat 最远能影响到 `ρ = sqrt(2 ln 255) ≈ 3.33`，即 3.33σ，所以 3σ 的包围盒会切掉 3σ 到 3.33σ 之间很弱的一圈（3DGS 也一样）。
 
 ### 5.9 长轴与短轴
 
@@ -392,7 +411,7 @@ tile 求交时用的是以 `means2d` 为中心、半边长为 `radius` 的正方
                                         [S_01, S_11]]
 ```
 
-`Σ` 就是屏幕椭圆的“协方差”：椭圆方程是 `(p − c)ᵀ Σ⁻¹ (p − c) = 1`。逐项写出来：
+`Σ` 就是屏幕椭圆的“协方差”：椭圆方程是 `(r − c)ᵀ Σ⁻¹ (r − c) = 1`，`r = (x, y)`。逐项写出来：
 
 ```text
 Σ_00 = x_c² − S_00 / S_22          = half_extend.x
@@ -406,8 +425,8 @@ tile 求交时用的是以 `means2d` 为中心、半边长为 `radius` 的正方
 
 ```text
 λ₁,₂ = (Σ_00 + Σ_11) / 2 ± sqrt( ((Σ_00 − Σ_11) / 2)² + Σ_01² )
-半长轴 = sqrt(λ₁)，半短轴 = sqrt(λ₂)
-长轴与 x 轴的夹角 θ = ½ · atan2(2 Σ_01, Σ_00 − Σ_11)
+半长轴 = sqrt(λ₁)，半短轴 = sqrt(λ₂)          （λ₁ ≥ λ₂ 是 Σ 的两个特征值）
+长轴与 x 轴的夹角 φ = ½ · atan2(2 Σ_01, Σ_00 − Σ_11)
 ```
 
 **例子**：半长轴 2、半短轴 1、旋转 45° 的椭圆，`Σ = [[2.5, 1.5], [1.5, 2.5]]`。
@@ -423,7 +442,7 @@ tile 求交时用的是以 `means2d` 为中心、半边长为 `radius` 的正方
 |---|---|---|
 | 投影阶段的 `radius` | `Σ` 的对角线 | 正方形包围盒 |
 | Compact Box（6.2 节） | 完整的 `Σ⁻¹`，含交叉项 | 倾斜的椭圆和 tile 逐个求交 |
-| `projected_surfel_radii` | splat 中心处的局部线性近似 `J Jᵀ` | 近似的长轴半径 `3 · sqrt(λ_max)` |
+| `projected_surfel_radii` | splat 中心处的局部线性近似 `J Jᵀ` | 近似的长轴半径 `3 · sqrt(λ_max)`，`λ_max` 是 `J Jᵀ` 的最大特征值 |
 
 `projected_surfel_radii`（`projected_surfel_radii.cu`）是一个单独导出的工具函数，`rasterization_2dgs` 不调用它。它用 `(x, y)` 对 `(u, v)` 在 splat 中心处的雅可比矩阵 `J` 近似屏幕椭圆，`Σ ≈ J Jᵀ`（中心坐标会先被限制在图像附近）。splat 正对相机时投影是仿射的，这个近似是精确的；splat 倾斜时它和精确的 `Σ` 不同。
 
@@ -432,23 +451,23 @@ tile 求交时用的是以 `means2d` 为中心、半边长为 `radius` 的正方
 也可以从点方程出发，Compact Box 用的就是这条路。由 5.5 节，屏幕椭圆的点方程矩阵 `Q_pt ∝ adj(S)`（`adj(S) = det(S) · S⁻¹`）。把它分块：
 
 ```text
-Q_pt = [ A    b   ]        A：2×2，b：2×1，c₂₂：标量
-       [ bᵀ   c₂₂ ]
+Q_pt = [ A    b ]        A：2×2，b：2×1，γ：标量
+       [ bᵀ   γ ]
 
-点 r = (x, y) 在椭圆上：  rᵀ A r + 2 bᵀ r + c₂₂ = 0
+点 r = (x, y) 在椭圆上：  rᵀ A r + 2 bᵀ r + γ = 0
 ```
 
 **配方**，也就是把坐标原点平移到椭圆中心：令 `r = μ + Δ`，选 `μ` 让一次项消失，即 `A μ + b = 0`：
 
 ```text
 μ = −A⁻¹ b                                    （椭圆中心，等于 means2d）
-Δᵀ A Δ = k,          k = bᵀ A⁻¹ b − c₂₂
-⇒  Δᵀ (A / k) Δ = 1,          A / k = Σ⁻¹
+Δᵀ A Δ = κ,          κ = bᵀ A⁻¹ b − γ
+⇒  Δᵀ (A / κ) Δ = 1,          A / κ = Σ⁻¹
 ```
 
 一维的类比：`x² − 6x + 5 = 0` 配方得 `(x − 3)² = 4`，3 是中心，4 是右边的常数。
 
-`isect_tiles.cu` 的 `cb_derive_q_from_ray_transform` 正是这么做的：先由 `M` 算出 `S` 的 6 个元素，再用伴随矩阵得到 `c00`…`c22`，然后计算 `μ`、`k` 和 `Q = A / k`（代码中的 `q00`、`q01`、`q11`）。数值上 `Q = Σ⁻¹`，`μ = means2d`。
+`isect_tiles.cu` 的 `cb_derive_q_from_ray_transform` 正是这么做的：先由 `M` 算出 `S` 的 6 个元素，再用伴随矩阵得到 `c00`…`c22`（`A`、`b`、`γ` 的元素），然后计算 `μ`、`κ`（代码中的 `k`）和 `Q = A / κ`（代码中的 `q00`、`q01`、`q11`）。数值上 `Q = Σ⁻¹`，`μ = means2d`。
 
 ---
 
@@ -465,7 +484,7 @@ Q_pt = [ A    b   ]        A：2×2，b：2×1，c₂₂：标量
    isect_id = camera_id << (32 + tile_n_bits)  |  tile_id << 32  |  depth 的 float32 位模式
    ```
 
-   深度为正数时，float32 的位模式按整数比较的顺序与按数值比较相同。
+   `tile_n_bits` 是表示 `tile_id` 需要的位数。深度为正数时，float32 的位模式按整数比较的顺序与按数值比较相同。
 3. 把所有键排序以后，同一相机、同一 tile 的条目排在一起，并按 **splat 中心深度** `depths = mean_c.z` 从近到远排列。`flatten_ids` 记录排序后每个条目对应 `[C·N]`（或 `[nnz]`）中的哪个下标；`isect_offset_encode` 给出每个 tile 在列表中的起点。
 
 注意：排序用的是每个 splat 唯一的中心深度，而不是每个像素各自的交点深度，所以同一个 tile 内所有像素的混合顺序相同。
@@ -474,14 +493,14 @@ Q_pt = [ A    b   ]        A：2×2，b：2×1，c₂₂：标量
 
 在粗选的正方形范围内，再去掉椭圆碰不到的 tile。
 
-- **阈值**：像素被保留需要 `opacity · exp(−r²/2) ≥ 1/255`，即 `r² ≤ 2 ln(255 · opacity)`。代码用
+- **阈值**：像素被保留需要 `opacity · exp(−ρ²/2) ≥ 1/255`，即 `ρ² ≤ 2 ln(255 · opacity)`。代码用
 
   ```text
   tau2 = compact_box_mult · 2 · ln(255 · opacity)      （或者用全局的 compact_box_tau2）
   ```
 
   `tau2 ≤ 0` 表示 opacity < 1/255，这个 splat 在任何像素都不可见，整个跳过。
-- **椭圆**：`cb_derive_q_from_ray_transform` 按 5.10 节求出中心 `μ` 和 `Q = Σ⁻¹`，保留区域是 `(p − μ)ᵀ Q (p − μ) ≤ tau2`。如果推导中的分母接近 0（`|S_22|`、`|det A|` 或 `|k|` 不超过 `1e-12`），或者 `Q` 不正定，就退回粗选的正方形范围。
+- **椭圆**：`cb_derive_q_from_ray_transform` 按 5.10 节求出中心 `μ` 和 `Q = Σ⁻¹`，保留区域是 `(r − μ)ᵀ Q (r − μ) ≤ tau2`。如果推导中的分母接近 0（`|S_22|`、`|det A|` 或 `|κ|` 不超过 `1e-12`），或者 `Q` 不正定，就退回粗选的正方形范围。
 - **实现**：`compact_box_impl="rect_min"` 对每个 tile 求二次型在矩形上的最小值；`"sweep"`（默认）按行或按列扫描，直接求出每一条带覆盖的 tile 区间。细节见 `COMPACT_BOX_SWEEP_CN.md`、`COMPACT_BOX_MATH.md`。
 - **两处近似**：和 5.8 节一样，把 1σ 椭圆绕中心放大 `sqrt(tau2)` 倍，只是 `sqrt(tau2)`σ 圆投影的近似；另外它没有考虑光栅化中的屏幕空间低通项（7.2 节）。
 
@@ -518,30 +537,32 @@ s = (ζ.x / ζ.z,  ζ.y / ζ.z)          像素射线与 splat 平面的交点 (
 ### 7.2 权重与 alpha（`raster_alpha_2dgs.cuh` 的 `surfel_alpha`）
 
 ```text
-G_3d  = s.x² + s.y²                                    交点到 splat 中心的距离²（σ 单位）
-G_2d  = FILTER_INV_SQUARE · |(px, py) − means2d|²       屏幕空间低通项，FILTER_INV_SQUARE = 2
-σ     = 0.5 · min(G_3d, G_2d)
-w     = exp(−σ)                                        高斯权重
+ρ²_3d = s.x² + s.y²                                    交点到 splat 中心的距离²（σ 单位）
+Δp    = (px, py) − means2d                             像素到椭圆中心的偏移（像素单位）
+ρ²_2d = FILTER_INV_SQUARE · |Δp|²                      屏幕空间低通项，FILTER_INV_SQUARE = 2
+η     = 0.5 · min(ρ²_3d, ρ²_2d)
+w     = exp(−η)                                        高斯权重
 alpha = min(0.999, opacity · w)
 ```
 
-`σ < 0` 或 `alpha < 1/255` 时跳过。（代码里 `G_3d`、`G_2d` 叫 `gauss_weight_3d`、`gauss_weight_2d`。）
+`η < 0` 或 `alpha < 1/255` 时跳过。代码里 `ρ²_3d`、`ρ²_2d`、`η` 分别叫 `gauss_weight_3d`、`gauss_weight_2d`、`sigma`。
 
 取 `min` 相当于权重取 `max(exp(−|s|²/2), exp(−|Δp|²))`：在 `means2d` 附近，即使 splat 很小或几乎侧对相机，也至少有一个标准差约 0.7 像素的二维高斯，起抗锯齿作用。
 
 ### 7.3 混合（`surfel_blend`）
 
-按排好的顺序从近到远：
+按排好的顺序从近到远。`color_i`、`n_i` 是第 i 个 splat 的颜色和（相机系）法向，`T_i` 是混合它之前的透射率，`pix_out`、`normal_out` 是这个像素的累加结果（代码中同名）：
 
 ```text
 vis_i    = T_i · alpha_i
 T_{i+1}  = T_i · (1 − alpha_i),       T_0 = 1
-color   += vis_i · c_i
-normal  += vis_i · n_i
+pix_out    += vis_i · color_i
+normal_out += vis_i · n_i
 如果 T_{i+1} ≤ 1e-4：不混合这个 splat，像素结束
+T_final 是最后一个被混合的 splat 之后的透射率
 
 render_alphas = 1 − T_final
-render_colors = color + T_final · background      （有 backgrounds 时）
+render_colors = pix_out + T_final · background      （有 backgrounds 时）
 ```
 
 `render_normals` 是 splat 法向的加权和，没有归一化，长度不超过 alpha。
@@ -567,7 +588,7 @@ render_colors = color + T_final · background      （有 backgrounds 时）
 
 ### 7.5 subtile 前向（`rasterize_forward="subtile"`）
 
-要求 `tile_size=16`。每个 splat 读进共享内存时，顺便算出它可能影响 tile 中的哪些 8×4 子块：把子块的四个角映射到 `(u, v)`，看映射后的四边形是否进入半径 `sqrt(2τ)` 的圆（`τ = ln(255 · opacity)`），再检查低通项能否够到这个子块。每个 warp 只处理会影响自己子块的 splat。被跳过的 splat 在该子块的每个像素上 alpha 都低于阈值，所以输出和 `"pixel"` kernel 完全相同。
+要求 `tile_size=16`。每个 splat 读进共享内存时，顺便算出它可能影响 tile 中的哪些 8×4 子块：把子块的四个角映射到 `(u, v)`，看映射后的四边形是否进入半径 `sqrt(2 ln(255 · opacity))` 的圆（6.2 节的阈值），再检查低通项能否够到这个子块。每个 warp 只处理会影响自己子块的 splat。被跳过的 splat 在该子块的每个像素上 alpha 都低于阈值，所以输出和 `"pixel"` kernel 完全相同。
 
 ### 7.6 tile 掩码（`masks`）
 
@@ -581,24 +602,24 @@ render_colors = color + T_final · background      （有 backgrounds 时）
 
 ### 8.1 光栅化反向（`rasterize_to_pixels_2dgs_bwd.cu`）
 
-**从后往前回放**：每个像素从 `T_final = 1 − render_alphas` 出发，只处理排序列表中 `last_ids` 及之前的条目，从远到近，用 `T_i = T_{i+1} / (1 − alpha_i)` 恢复每个 splat 之前的透射率。`buffer = Σ_{j>i} vis_j · c_j` 记录已经处理过的、更远的 splat 的贡献。
+**从后往前回放**：每个像素从 `T_final = 1 − render_alphas` 出发，只处理排序列表中 `last_ids` 及之前的条目，从远到近，用 `T_i = T_{i+1} / (1 − alpha_i)` 恢复每个 splat 之前的透射率。`buffer = Σ_{j>i} vis_j · color_j` 记录已经处理过的、更远的 splat 的贡献。
 
-**颜色和 alpha**：
+**颜色和 alpha**（`v_color`、`v_alpha_out` 是这个像素的 `render_colors`、`render_alphas` 收到的梯度，`k` 遍历颜色通道）：
 
 ```text
-v_c_i     = vis_i · v_color
-v_alpha_i = Σ_k ( c_i[k] · T_i − buffer[k] / (1 − alpha_i) ) · v_color[k]
+v_color_i = vis_i · v_color
+v_alpha_i = Σ_k ( color_i[k] · T_i − buffer[k] / (1 − alpha_i) ) · v_color[k]
           + 法向的同类项
           + T_final / (1 − alpha_i) · v_alpha_out
           − T_final / (1 − alpha_i) · Σ_k background[k] · v_color[k]       （有 backgrounds 时）
           + distortion 项
 ```
 
-`alpha_i` 没有被 0.999 截断时：`v_opacity = w · v_alpha`，`v_w = opacity · v_alpha`（`w` 是 7.2 节的高斯权重）。
+`alpha_i` 没有被 0.999 截断时：`v_opacity = w · v_alpha_i`，`v_w = opacity · v_alpha_i`（`w` 是 7.2 节的高斯权重）。
 
 **几何**：取决于前向的 `min` 选中了哪一项。
 
-- `G_3d ≤ G_2d`（用了交点）：梯度经 `s → ζ → h_u, h_v → M_u, M_v, M_w` 传给射线变换：
+- `ρ²_3d ≤ ρ²_2d`（用了交点）：梯度经 `s → ζ → h_u, h_v → M_u, M_v, M_w` 传给射线变换：
 
   ```text
   v_s   = −w · s · v_w
@@ -607,7 +628,7 @@ v_alpha_i = Σ_k ( c_i[k] · T_i − buffer[k] / (1 − alpha_i) ) · v_color[k]
   v_M_u = −v_h_u,   v_M_v = −v_h_v,   v_M_w = px · v_h_u + py · v_h_v
   ```
 
-- `G_3d > G_2d`（用了低通项）：梯度只传给 `means2d`：
+- `ρ²_3d > ρ²_2d`（用了低通项）：梯度只传给 `means2d`：
 
   ```text
   v_means2d = v_w · (−w) · FILTER_INV_SQUARE · (means2d − (px, py))
@@ -631,7 +652,7 @@ v_densify = ( v_M[0][2],  v_M[1][2] ) · M[2][2]
 
 输入是来自光栅化的 `v_ray_transforms`，以及 `v_means2d`、`v_depths`、`v_normals`。下面把累加中的 3×3 梯度记作 `v_M`。
 
-1. **深度**：`depths = M[2][2]`，所以 `v_M[2][2] += v_depth`。
+1. **深度**：`depths = M[2][2]`，所以 `v_M[2][2] += v_depth`（`v_depth` 是这个 splat 的 `depths` 收到的梯度）。
 2. **means2d**：对 `means2d = (S_02 / S_22, S_12 / S_22)` 关于 `M_u`、`M_v`、`M_w` 求导，加到 `v_M` 上。`M_w` 同时出现在 `S_02`（或 `S_12`）和 `S_22` 中：
 
    ```text
@@ -644,12 +665,12 @@ v_densify = ( v_M[0][2],  v_M[1][2] ) · M[2][2]
    ```text
    M = K · uv_to_cam                    ⇒   v_uv_to_cam = Kᵀ · v_M
    uv_to_cam = [R s_u t_u | R s_v t_v | R p_k + t]
-                                        ⇒   v_RS = Rᵀ · v_uv_to_cam
-   v_RS 的三列分别是 s_u t_u、s_v t_v、p_k 的梯度（世界系）：
+                                        ⇒   [g₀ | g₁ | g₂] = Rᵀ · v_uv_to_cam
+   g₀、g₁、g₂ 分别是 s_u t_u、s_v t_v、p_k 的梯度（世界系），代码中这个矩阵叫 v_RS：
 
-   v_means  += v_RS 的第 2 列
-   v_s_u     = v_RS 的第 0 列 · t_u,       v_s_v = v_RS 的第 1 列 · t_v
-   v_R_splat = [ v_RS 的第 0 列 · s_u  |  v_RS 的第 1 列 · s_v  |  ±Rᵀ · v_normal ]
+   v_means  += g₂
+   v_s_u     = g₀ · t_u,       v_s_v = g₁ · t_v
+   v_R_splat = [ s_u · g₀  |  s_v · g₁  |  ±Rᵀ · v_normal ]
              → quat_to_rotmat_vjp → v_quat
    ```
 
@@ -657,14 +678,14 @@ v_densify = ( v_M[0][2],  v_M[1][2] ) · M[2][2]
 
 ### 8.4 相机梯度（`viewmats`、`Ks`）
 
-把射线变换写成 `M = K · [R | t] · A`，其中
+把射线变换写成 `M = K · [R | t] · P_h`，其中 `P_h` 把 `(u, v, 1)` 映到 splat 点的世界系齐次坐标 `(P(u, v), 1)`（第 3 节）：
 
 ```text
-A = [[s_u t_u,  s_v t_v,  p_k],          （4×3）
-     [0,        0,        1  ]]
+P_h = [[s_u t_u,  s_v t_v,  p_k],        （4×3）
+       [0,        0,        1  ]]
 ```
 
-- **viewmats**（`_v_viewmats_2dgs_unpacked`）：`v_[R | t] = Kᵀ · v_M · Aᵀ`，再加上 CUDA 里直接算出的法向项（法向 `R t_w` 对 `R` 的梯度）。
+- **viewmats**（`_v_viewmats_2dgs_unpacked`）：`v_[R | t] = Kᵀ · v_M · P_hᵀ`，再加上 CUDA 里直接算出的法向项（法向 `R t_w` 对 `R` 的梯度）。
 - **Ks**（`_grad_K_2dgs_*`）：由 `uv_to_cam = K⁻¹ M`，`M` 的第 0 行是 `fx · uv_to_cam[0] + cx · uv_to_cam[2]`，第 1 行是 `fy · uv_to_cam[1] + cy · uv_to_cam[2]`，所以
 
   ```text
@@ -714,7 +735,7 @@ A = [[s_u t_u,  s_v t_v,  p_k],          （4×3）
 
 ### 9.3 训练中的用法（`examples/simple_trainer_2dgs.py`）
 
-- **法向一致性损失**：`1 − Σ(render_normals · surf_normals · alpha.detach())`，从 `normal_start_iter` 开始启用。
+- **法向一致性损失**：`1 − Σ(render_normals · surf_normals · render_alphas.detach())`，求和沿法向的三个分量，从 `normal_start_iter` 开始启用。
 - **distortion 损失**：`render_distort.mean()`，从 `dist_start_iter` 开始启用。
 - **致密化**：`DefaultStrategy` 使用 `meta["gradient_2dgs"]`（8.2 节）。
 
@@ -752,6 +773,8 @@ A = [[s_u t_u,  s_v t_v,  p_k],          （4×3）
 
 ## 附录 A：GLM 列主序小抄
 
+表中的 `A`、`B`、`m`、`M` 表示任意 `mat3`，`v` 表示任意 `vec3`，和正文中的同名记号无关。
+
 | 写法 | GLM 中的含义 |
 |---|---|
 | `mat3(a, b, c,  d, e, f,  g, h, i)` | 按**列**填：第 0 列是 `(a, b, c)` |
@@ -778,7 +801,7 @@ A = [[s_u t_u,  s_v t_v,  p_k],          （4×3）
 正文没有使用论文中的 `W`、`H`。读论文时可以这样对应：
 
 - 论文的 `H`（4×4）把 `(u, v, 1, 1)` 变到世界系齐次坐标，`H = [[s_u t_u, s_v t_v, 0, p_k], [0, 0, 0, 1]]`；`W`（4×4）是世界系到屏幕的变换。
-- `(u, v, 1, 1)` 的第三个分量只和 `H` 的零列相乘，可以去掉；屏幕齐次坐标里重复的那个 z 也可以去掉。这样 `W H` 就化简成本文的 3×3 射线变换 `M = K · [R | t] · A`，其中 `A` 就是 `H` 去掉零列后剩下的 4×3 矩阵（8.4 节）。
+- `(u, v, 1, 1)` 的第三个分量只和 `H` 的零列相乘，可以去掉；屏幕齐次坐标里重复的那个 z 也可以去掉。这样 `W H` 就化简成本文的 3×3 射线变换 `M = K · [R | t] · P_h`，其中 `P_h` 就是 `H` 去掉零列后剩下的 4×3 矩阵（8.4 节）。
 - 论文用两个平面 `h_x = (−1, 0, 0, x)`、`h_y = (0, −1, 0, y)` 表示像素，并把它们变换到 splat 的局部坐标。对应本文 7.1 节的 `h_u = Mᵀ (−1, 0, px)` 和 `h_v = Mᵀ (0, −1, py)`。注意：点按 `p = M q` 变换时，平面（直线）按 `Mᵀ` 变换，用的是转置，而不是逆矩阵。
 - 论文里用 `h_u`、`h_v` 的分量写出的 `u(x)`、`v(x)` 公式，就是叉积 `ζ = h_u × h_v` 的 `ζ.x / ζ.z` 和 `ζ.y / ζ.z`。
 
