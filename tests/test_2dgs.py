@@ -7,190 +7,6 @@ import torch
 device = torch.device("cuda:0")
 
 
-def _make_grad_K_2dgs_inputs(
-    *,
-    c: int = 1,
-    n: int = 16,
-    device: torch.device | str = "cpu",
-    visible_fraction: float = 0.5,
-):
-    torch.manual_seed(42 + c + n)
-    Ks = torch.eye(3, device=device, dtype=torch.float32).repeat(c, 1, 1)
-    Ks[:, 0, 0] = 500 + torch.rand(c, device=device) * 300
-    Ks[:, 1, 1] = 500 + torch.rand(c, device=device) * 300
-    Ks[:, 0, 2] = 320 + torch.rand(c, device=device) * 10
-    Ks[:, 1, 2] = 240 + torch.rand(c, device=device) * 10
-    ray_transforms = torch.randn(c, n, 3, 3, device=device)
-    v_ray_transforms = torch.randn(c, n, 3, 3, device=device)
-    radii = (torch.rand(c, n, device=device) < visible_fraction).to(torch.int32)
-    return Ks, ray_transforms, v_ray_transforms, radii
-
-
-def test_grad_K_2dgs_direct_matches_reference():
-    from gsplat.cuda._wrapper import _grad_K_2dgs_direct, _grad_K_2dgs_reference
-
-    Ks, ray_transforms, v_ray_transforms, radii = _make_grad_K_2dgs_inputs(
-        c=1, n=32
-    )
-
-    grad_K = _grad_K_2dgs_direct(
-        Ks=Ks,
-        ray_transforms=ray_transforms,
-        v_ray_transforms=v_ray_transforms,
-        radii=radii,
-    )
-    expected = _grad_K_2dgs_reference(
-        Ks=Ks,
-        ray_transforms=ray_transforms,
-        v_ray_transforms=v_ray_transforms,
-        radii=radii,
-    )
-
-    torch.testing.assert_close(grad_K, expected)
-
-
-def test_grad_K_2dgs_visible_single_camera_matches_reference():
-    from gsplat.cuda._wrapper import (
-        _grad_K_2dgs_reference,
-        _grad_K_2dgs_visible_single_camera,
-    )
-
-    Ks, ray_transforms, v_ray_transforms, radii = _make_grad_K_2dgs_inputs(
-        c=1, n=48, visible_fraction=0.25
-    )
-
-    grad_K = _grad_K_2dgs_visible_single_camera(
-        Ks=Ks,
-        ray_transforms=ray_transforms,
-        v_ray_transforms=v_ray_transforms,
-        radii=radii,
-    )
-    expected = _grad_K_2dgs_reference(
-        Ks=Ks,
-        ray_transforms=ray_transforms,
-        v_ray_transforms=v_ray_transforms,
-        radii=radii,
-    )
-
-    torch.testing.assert_close(grad_K, expected)
-
-
-def test_grad_K_2dgs_dispatcher_uses_requested_implementation(monkeypatch):
-    from gsplat.cuda._wrapper import (
-        _grad_K_2dgs_from_env,
-        _grad_K_2dgs_visible_single_camera,
-    )
-
-    Ks, ray_transforms, v_ray_transforms, radii = _make_grad_K_2dgs_inputs(
-        c=1, n=24, visible_fraction=0.5
-    )
-    monkeypatch.setenv("GSPLAT_GRAD_K_2DGS_IMPL", "visible_single_camera")
-
-    grad_K = _grad_K_2dgs_from_env(
-        Ks=Ks,
-        ray_transforms=ray_transforms,
-        v_ray_transforms=v_ray_transforms,
-        radii=radii,
-    )
-    expected = _grad_K_2dgs_visible_single_camera(
-        Ks=Ks,
-        ray_transforms=ray_transforms,
-        v_ray_transforms=v_ray_transforms,
-        radii=radii,
-    )
-
-    torch.testing.assert_close(grad_K, expected)
-
-
-def test_grad_K_2dgs_packed_direct_inverts_each_camera_once(monkeypatch):
-    from gsplat.cuda._wrapper import _grad_K_2dgs_packed_direct
-
-    Ks, ray_transforms_dense, v_ray_transforms_dense, _ = _make_grad_K_2dgs_inputs(
-        c=3, n=4
-    )
-    camera_ids = torch.tensor([0, 1, 1, 2, 0, 2], dtype=torch.int64)
-    gaussian_ids = torch.tensor([0, 1, 3, 2, 2, 0], dtype=torch.int64)
-    ray_transforms = ray_transforms_dense[camera_ids, gaussian_ids]
-    v_ray_transforms = v_ray_transforms_dense[camera_ids, gaussian_ids]
-    original_inverse = torch.Tensor.inverse
-    inverse_shapes = []
-
-    def _record_inverse(tensor):
-        inverse_shapes.append(tuple(tensor.shape))
-        return original_inverse(tensor)
-
-    monkeypatch.setattr(torch.Tensor, "inverse", _record_inverse)
-
-    grad_K = _grad_K_2dgs_packed_direct(
-        Ks=Ks,
-        camera_ids=camera_ids,
-        ray_transforms=ray_transforms,
-        v_ray_transforms=v_ray_transforms,
-    )
-
-    assert inverse_shapes == [(Ks.shape[0], 3, 3)]
-    assert grad_K.shape == Ks.shape
-
-
-def test_grad_K_2dgs_packed_direct_avoids_tensor_bool_accumulation(monkeypatch):
-    from gsplat.cuda._wrapper import _grad_K_2dgs_packed_direct
-
-    Ks, ray_transforms_dense, v_ray_transforms_dense, _ = _make_grad_K_2dgs_inputs(
-        c=3, n=4
-    )
-    camera_ids = torch.tensor([0, 1, 1, 2, 0, 2], dtype=torch.int64)
-    gaussian_ids = torch.tensor([0, 1, 3, 2, 2, 0], dtype=torch.int64)
-    ray_transforms = ray_transforms_dense[camera_ids, gaussian_ids]
-    v_ray_transforms = v_ray_transforms_dense[camera_ids, gaussian_ids]
-
-    def _forbid_tensor_bool(_tensor):
-        raise AssertionError("packed accumulation should not convert tensors to bool")
-
-    monkeypatch.setattr(torch.Tensor, "__bool__", _forbid_tensor_bool)
-
-    grad_K = _grad_K_2dgs_packed_direct(
-        Ks=Ks,
-        camera_ids=camera_ids,
-        ray_transforms=ray_transforms,
-        v_ray_transforms=v_ray_transforms,
-    )
-
-    assert grad_K.shape == Ks.shape
-
-
-def test_v_viewmats_2dgs_packed_avoids_tensor_bool_accumulation(monkeypatch):
-    from gsplat.cuda._wrapper import _v_viewmats_2dgs_packed
-
-    torch.manual_seed(42)
-    C, N = 3, 5
-    camera_ids = torch.tensor([0, 1, 1, 2, 0, 2], dtype=torch.int64)
-    gaussian_ids = torch.tensor([0, 1, 3, 2, 4, 0], dtype=torch.int64)
-    means = torch.randn(N, 3)
-    quats = torch.randn(N, 4)
-    scales = torch.rand(N, 3) + 0.1
-    viewmats = torch.eye(4).repeat(C, 1, 1)
-    Ks = torch.eye(3).repeat(C, 1, 1)
-    v_ray_transforms = torch.randn(camera_ids.shape[0], 3, 3)
-
-    def _forbid_tensor_bool(_tensor):
-        raise AssertionError("packed accumulation should not convert tensors to bool")
-
-    monkeypatch.setattr(torch.Tensor, "__bool__", _forbid_tensor_bool)
-
-    v_viewmats = _v_viewmats_2dgs_packed(
-        means=means,
-        quats=quats,
-        scales=scales,
-        viewmats=viewmats,
-        Ks=Ks,
-        camera_ids=camera_ids,
-        gaussian_ids=gaussian_ids,
-        v_ray_transforms=v_ray_transforms,
-    )
-
-    assert v_viewmats.shape == viewmats.shape
-
-
 def test_fully_fused_projection_packed_2dgs_backward_return_arity(monkeypatch):
     import gsplat.cuda._wrapper as wrapper
 
@@ -225,8 +41,8 @@ def test_fully_fused_projection_packed_2dgs_backward_return_arity(monkeypatch):
         True,
         True,
         True,
-        True,
-        True,
+        False,
+        False,
         False,
         False,
         False,
@@ -249,12 +65,6 @@ def test_fully_fused_projection_packed_2dgs_backward_return_arity(monkeypatch):
         return bwd
 
     monkeypatch.setattr(wrapper, "_make_lazy_cuda_func", make_lazy_cuda_func)
-    monkeypatch.setattr(
-        wrapper, "_v_viewmats_2dgs_packed", lambda **kwargs: torch.zeros_like(viewmats)
-    )
-    monkeypatch.setattr(
-        wrapper, "_grad_K_2dgs_packed_direct", lambda **kwargs: torch.zeros_like(Ks)
-    )
 
     result = wrapper._FullyFusedProjectionPacked2DGS.backward(
         ctx,
@@ -428,6 +238,64 @@ def test_projection_2dgs_normal_viewmat_grad(test_data):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_projection_2dgs_Ks_grad_skips_culled_rows(test_data):
+    from gsplat.cuda._wrapper import fully_fused_projection_2dgs
+
+    # The Ks gradient of several cameras must not read the ray transforms of
+    # culled surfels, which the forward leaves uninitialized.
+    viewmats, Ks = _make_two_camera_inputs(test_data)
+    height = test_data["height"]
+    width = test_data["width"]
+    means, quats, scales = (test_data[k] for k in ("means", "quats", "scales"))
+
+    def grad_K(means, quats, scales):
+        Ks_ = Ks.clone().requires_grad_(True)
+        radii, means2d, _, ray_transforms, _ = fully_fused_projection_2dgs(
+            means, quats, scales, viewmats, Ks_, width, height
+        )
+        valid = radii > 0
+        torch.manual_seed(0)
+        loss = (ray_transforms[valid] * torch.randn_like(ray_transforms[valid])).sum()
+        loss = loss + (means2d[valid] * torch.randn_like(means2d[valid])).sum()
+        return torch.autograd.grad(loss, Ks_)[0]
+
+    expected = grad_K(means, quats, scales)
+
+    # Append surfels behind the cameras, then leave NaNs in the block that the
+    # ray transforms will reuse. N = 2^16 keeps means2d (C * N * 2 floats) in
+    # the small-block pool, so ray_transforms is the first large block.
+    N = 1 << 16
+    n_culled = N - len(means)
+    behind = torch.tensor([[0.0, 0.0, -3.0]], device=device).repeat(n_culled, 1)
+    means = torch.cat([means, behind])
+    quats = torch.cat([quats, quats[:1].repeat(n_culled, 1)])
+    scales = torch.cat([scales, scales[:1].repeat(n_culled, 1)])
+    poison = torch.full((2, N, 3, 3), float("nan"), device=device)
+    del poison
+
+    actual = grad_K(means, quats, scales)
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_projection_2dgs_packed_rejects_camera_grads(test_data):
+    from gsplat.cuda._wrapper import fully_fused_projection_2dgs
+
+    means, quats, scales = (test_data[k] for k in ("means", "quats", "scales"))
+    width, height = test_data["width"], test_data["height"]
+    for name in ("viewmats", "Ks"):
+        cameras = {"viewmats": test_data["viewmats"], "Ks": test_data["Ks"]}
+        cameras[name] = cameras[name].clone().requires_grad_(True)
+        args = (means, quats, scales, cameras["viewmats"], cameras["Ks"], width, height)
+        with torch.no_grad():
+            fully_fused_projection_2dgs(*args, packed=True)
+        means2d = fully_fused_projection_2dgs(*args, packed=True)[3]
+        with pytest.raises(NotImplementedError):
+            means2d.sum().backward()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
 def test_projection_2dgs_degenerate_surfel_has_zero_radius():
     from gsplat.cuda._wrapper import fully_fused_projection_2dgs
 
@@ -521,8 +389,6 @@ def test_fully_fused_projection_packed_2dgs(
     quats = test_data["quats"].detach().clone().requires_grad_(True)
     scales = test_data["scales"].detach().clone().requires_grad_(True)
     means = test_data["means"].detach().clone().requires_grad_(True)
-    viewmats = viewmats.detach().clone().requires_grad_(True)
-    Ks = Ks.detach().clone().requires_grad_(True)
 
     (
         camera_ids,
@@ -1134,16 +1000,14 @@ def test_rasterization_2dgs_packed_matches_unpacked(test_data, sparse_grad: bool
         means = test_data["means"].detach().clone().requires_grad_(True)
         quats = test_data["quats"].detach().clone().requires_grad_(True)
         scales = test_data["scales"].detach().clone().requires_grad_(True)
-        viewmats = base_viewmats.detach().clone().requires_grad_(True)
-        Ks = base_Ks.detach().clone().requires_grad_(True)
         outputs = rasterization_2dgs(
             means,
             quats,
             scales,
             opacities,
             colors,
-            viewmats,
-            Ks,
+            base_viewmats,
+            base_Ks,
             width,
             height,
             packed=packed,

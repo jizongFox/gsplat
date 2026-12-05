@@ -84,7 +84,7 @@ tile、每个像素的权重怎样计算、梯度怎样传回去。每个公式�
 文件 & 内容 \\
 \midrule
 \path{gsplat/rendering.py}：\code{rasterization_2dgs} & 入口，串起整个流程 \\
-\path{gsplat/cuda/_wrapper.py} & Python 封装和 autograd：\code{fully_fused_projection_2dgs}、\code{rasterize_to_pixels_2dgs}、\code{rasterize_to_indices_in_range_2dgs}、\code{projected_surfel_radii}；相机梯度 \code{_grad_K_2dgs_*}、\code{_v_viewmats_2dgs_*} \\
+\path{gsplat/cuda/_wrapper.py} & Python 封装和 autograd：\code{fully_fused_projection_2dgs}、\code{rasterize_to_pixels_2dgs}、\code{rasterize_to_indices_in_range_2dgs}、\code{projected_surfel_radii}；相机梯度 \code{_grad_K_2dgs}、\code{_v_viewmats_2dgs_unpacked} \\
 \path{gsplat/cuda/csrc/fully_fused_projection_2dgs_fwd.cu} & 投影前向（非 packed）：射线变换、\code{means2d}、\code{radii}、\code{depths}、法向 \\
 \path{gsplat/cuda/csrc/fully_fused_projection_packed_2dgs_fwd.cu} & 投影前向（packed） \\
 \path{gsplat/cuda/csrc/fully_fused_projection_2dgs_bwd.cu}、\path{..._packed_2dgs_bwd.cu} & 投影反向 \\
@@ -901,17 +901,18 @@ $M = K\, [R \mid \vect{t}]\, P_h$。下面的 $\grad{M}$ 指第~\ref{sec:proj-bw
 \begin{itemize}
 \item \textbf{viewmats}（\code{_v_viewmats_2dgs_unpacked}）：$\grad{[R \mid \vect{t}]} = K\T \grad{M} P_h\T$，再加上 CUDA
   里直接算出的法向项（法向 $R\vect{t}_w$ 对 $R$ 的梯度）。
-\item \textbf{Ks}（\code{_grad_K_2dgs_*}）：记 $U_i$、$\grad{M}_i$ 为第 $i$ 行。由 $U = K^{-1} M$，$M$ 的第 0 行是
+\item \textbf{Ks}（\code{_grad_K_2dgs}）：记 $U_i$、$\grad{M}_i$ 为第 $i$ 行。由 $U = K^{-1} M$，$M$ 的第 0 行是
   $f_x U_0 + c_x U_2$，第 1 行是 $f_y U_1 + c_y U_2$，所以（$\cdot$ 是点积）
   \begin{equation}
     \grad{f}_x = U_0 \cdot \grad{M}_0, \quad \grad{c}_x = U_2 \cdot \grad{M}_0, \quad
     \grad{f}_y = U_1 \cdot \grad{M}_1, \quad \grad{c}_y = U_2 \cdot \grad{M}_1,
   \end{equation}
-  只对 \code{radii > 0} 的条目求和。具体实现由环境变量 \code{GSPLAT_GRAD_K_2DGS_IMPL} 选择：\code{reference}、
-  \code{direct} 或 \code{visible_single_camera}（默认），测试保证它们和 \code{reference} 一致。
-\item \textbf{packed 模式}用的不是第~\ref{sec:proj-bwd} 节累加后的 $\grad{M}$，而是 $\grad{M}_{\text{rast}}$，也没有法向项，
-  所以相机梯度不完整（docstring 里有警告）。
-\item 两种模式都会把相机梯度中的 NaN 和 Inf 置为 0。
+  只对 \code{radii > 0} 的条目求和：被剔除条目的 \code{ray_transforms} 未初始化（第~\ref{sec:cull} 节），先置 0 再参与计算。
+  和前向一样，$K$ 只取 $f_x$、$f_y$、$c_x$、$c_y$，所以 $U_0 = (M_0 - c_x M_2) / f_x$、$U_1 = (M_1 - c_y M_2) / f_y$、
+  $U_2 = M_2$；\code{Ks} 其余元素的梯度为 0。viewmats 的 $K\T$ 也按这四个值构造。
+\item \textbf{packed 模式}只有光栅器传来的 $\grad{M}_{\text{rast}}$，没有第~\ref{sec:proj-bwd} 节的 \code{means2d}、深度和
+  法向项，所以不支持相机梯度：\code{viewmats} 或 \code{Ks} 需要梯度时，反向会抛出 \code{NotImplementedError}。
+\item 非 packed 模式会把相机梯度中的 NaN 和 Inf 置为 0。
 \end{itemize}
 
 % ======================================================================
@@ -1006,7 +1007,7 @@ $M = K\, [R \mid \vect{t}]\, P_h$。下面的 $\grad{M}$ 指第~\ref{sec:proj-bw
   （1、2、3、4、8、16、…、512），\code{rasterize_to_pixels_2dgs} 会在深度通道\textbf{之后}补上未初始化的通道
   （\code{torch.empty}），这时“最后一个通道”就不再是深度。
 \item \textbf{非 packed 模式下，被剔除条目的 \code{means2d}、\code{ray_transforms}、\code{normals} 是未初始化的}（第~\ref{sec:cull} 节）。
-\item \textbf{packed 模式下相机梯度不完整}（第~\ref{sec:cam-bwd} 节）。
+\item \textbf{packed 模式下不支持相机梯度}，需要时反向会报错（第~\ref{sec:cam-bwd} 节）。
 \item \textbf{\code{absgrad} 只作用于 \code{means2d}}，而 \code{means2d} 的梯度只来自低通项；\code{gradient_2dgs} 没有 \code{.absgrad}。
 \item \textbf{$K$ 的 skew 被忽略}（第~\ref{sec:ray} 节）。
 \item \textbf{梯度不能逐位复现}（\code{atomicAdd}，第~\ref{sec:raster-bwd} 节）。
