@@ -63,6 +63,51 @@ def test_strategy():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_default_strategy_keeps_opacities_at_step_0():
+    from gsplat.rendering import rasterization
+    from gsplat.strategy import DefaultStrategy
+
+    torch.manual_seed(42)
+    N = 100
+    params = torch.nn.ParameterDict(
+        {
+            "means": torch.randn(N, 3),
+            "scales": torch.rand(N, 3),
+            "quats": torch.randn(N, 4),
+            "opacities": torch.logit(torch.full((N,), 0.1)),
+            "colors": torch.rand(N, 3),
+        }
+    ).to(device)
+    optimizers = {k: torch.optim.Adam([v], lr=1e-3) for k, v in params.items()}
+    strategy = DefaultStrategy()
+    state = strategy.initialize_state()
+
+    def train_step(step):
+        render_colors, _, info = rasterization(
+            means=params["means"],
+            quats=params["quats"],
+            scales=torch.exp(params["scales"]),
+            opacities=torch.sigmoid(params["opacities"]),
+            colors=params["colors"],
+            viewmats=torch.eye(4, device=device)[None],
+            Ks=torch.eye(3, device=device)[None],
+            width=10,
+            height=10,
+        )
+        strategy.step_pre_backward(params, optimizers, state, step=step, info=info)
+        render_colors.mean().backward()
+        strategy.step_post_backward(params, optimizers, state, step=step, info=info)
+
+    # Training starts at step 0, which is not an opacity reset.
+    train_step(0)
+    torch.testing.assert_close(
+        torch.sigmoid(params["opacities"]), torch.full((N,), 0.1, device=device)
+    )
+    train_step(strategy.reset_every)
+    assert (torch.sigmoid(params["opacities"]) <= 2 * strategy.prune_opa + 1e-6).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
 def test_strategy_requires_grad():
     from gsplat.rendering import rasterization
     from gsplat.strategy import DefaultStrategy, MCMCStrategy
