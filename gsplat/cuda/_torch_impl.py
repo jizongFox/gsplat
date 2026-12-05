@@ -286,7 +286,7 @@ def _fully_fused_projection(
         means2d, covars2d = _ortho_proj(means_c, covars_c, Ks, width, height)
     elif camera_model == "fisheye":
         means2d, covars2d = _fisheye_proj(
-            means_c, covars_c, Ks, width, height, **camera_params
+            means_c, covars_c, Ks, width, height, **(camera_params or {})
         )
     elif camera_model == "pinhole":
         means2d, covars2d = _persp_proj(means_c, covars_c, Ks, width, height)
@@ -323,13 +323,14 @@ def _fully_fused_projection(
 
     b = (covars2d[..., 0, 0] + covars2d[..., 1, 1]) / 2  # (...,)
     v1 = b + torch.sqrt(torch.clamp(b**2 - det, min=0.01))  # (...,)
-    radius = torch.ceil(3.0 * torch.sqrt(v1))  # (...,)
+    radius = 3.0 * torch.sqrt(v1)  # (...,)
     # v2 = b - torch.sqrt(torch.clamp(b**2 - det, min=0.01))  # (...,)
-    # radius = torch.ceil(3.0 * torch.sqrt(torch.max(v1, v2)))  # (...,)
+    # radius = 3.0 * torch.sqrt(torch.max(v1, v2))  # (...,)
 
     valid = (det > 0) & (depths > near_plane) & (depths < far_plane)
     radius[~valid] = 0.0
 
+    # cull with the unrounded radius, as the CUDA projection does
     inside = (
         (means2d[..., 0] + radius > 0)
         & (means2d[..., 0] - radius < width)
@@ -338,7 +339,7 @@ def _fully_fused_projection(
     )
     radius[~inside] = 0.0
 
-    radii = radius.int()
+    radii = torch.ceil(radius).int()
     return radii, means2d, depths, conics, compensations
 
 

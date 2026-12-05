@@ -169,7 +169,7 @@ def rasterization(
             number of bands. If set, the `colors` should be [(C,) N, K, 3] SH coefficients,
             else the `colors` should [(C,) N, D] post-activation color values. Default is None.
         packed: Whether to use packed mode which is more memory efficient but might or
-            might not be as fast. Default is True.
+            might not be as fast. Default is False.
         tile_size: The size of the tiles for rasterization. Default is 16.
             (Note: other values are not tested)
         compact_box: Enable Compact Box tile pruning based on projected Gaussian
@@ -416,7 +416,7 @@ def rasterization(
                 # colors is already [C, N, K, 3]
                 shs = colors
             colors = spherical_harmonics(sh_degree, dirs, shs, masks=masks)  # [C, N, 3]
-        # make it apple-to-apple with Inria's CUDA Backend.
+        # Offset by 0.5 as Inria's CUDA backend does, but without its clamp at zero.
         colors = colors + 0.5
 
     # If in distributed mode, we need to scatter the GSs to the destination ranks, based
@@ -752,8 +752,8 @@ def _rasterization(
             # colors is already [C, N, K, 3]
             shs = colors
         colors = spherical_harmonics(sh_degree, dirs, shs, masks=masks)  # [C, N, 3]
-        # make it apple-to-apple with Inria's CUDA Backend.
-        colors = torch.clamp_min(colors + 0.5, 0.0)
+        # Offset by 0.5 as Inria's CUDA backend does, but without its clamp at zero.
+        colors = colors + 0.5
 
     # Rasterize to pixels
     if render_mode in ["RGB+D", "RGB+ED"]:
@@ -1304,7 +1304,7 @@ def rasterization_2dgs(
         colors = spherical_harmonics(
             sh_degree, dirs, colors, masks=radii > 0
         )  # [nnz, D] or [C, N, 3]
-        # make it apple-to-apple with Inria's CUDA Backend.
+        # Offset by 0.5 as Inria's CUDA backend does, but without its clamp at zero.
         colors = colors + 0.5
 
     # Rasterize to pixels
