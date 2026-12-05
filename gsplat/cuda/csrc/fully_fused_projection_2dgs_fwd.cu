@@ -158,10 +158,13 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
     const vec3<T> M_v = glm::row(ray_transform, 1);  // gives y * z
     const vec3<T> M_w = glm::row(ray_transform, 2);  // gives z
 
-    // The 1-sigma circle u^2 + v^2 = 1 has dual conic diag(1, 1, -1) in (u, v, w).
-    // Its projection to the screen has dual conic S = M diag(1, 1, -1) M^T, M the ray
-    // transform, so S_ij = sum(dual_conic_diag * M_i * M_j) with M_i in {M_u, M_v, M_w}.
-    // (vec3 * vec3 is component-wise in GLM.)
+    // The 1-sigma circle u^2 + v^2 = 1, i.e. (u, v, 1) diag(1, 1, -1) (u, v, 1)^T = 0.
+    // Its dual conic (which lines a u + b v + c = 0 are tangent to the circle) is
+    // diag(1, 1, -1)^{-1} = diag(1, 1, -1), acting on line coefficients (a, b, c).
+    // On screen the dual conic becomes S = M diag(1, 1, -1) M^T (M: the ray transform):
+    // a screen line l is tangent to the projected ellipse iff l^T S l = 0.
+    // S_ij = sum(dual_conic_diag * M_i * M_j) with M_i in {M_u, M_v, M_w}
+    // (vec3 * vec3 is component-wise in GLM).
     const vec3<T> dual_conic_diag = vec3<T>(1.0f, 1.0f, -1.0f);
 
     // ==============================================
@@ -191,12 +194,19 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
         return;
     }
 
-    // ellipse center: (S_02, S_12) / S_22
+    // Vertical tangent lines x = a, i.e. l = (1, 0, -a), solve l^T S l = 0:
+    //   S_00 - 2 a S_02 + a^2 S_22 = 0, with roots a_1, a_2 (left / right tangents).
+    // Same for horizontal tangents y = b with S_11, S_12.
+    //
+    // ellipse center = midpoint of the tangents: (a_1 + a_2) / 2 = S_02 / S_22 (Vieta).
+    // This is the center of the projected 1-sigma ellipse, not the projection of the
+    // splat center (K (R p_k + t) divided by its z); the two agree only when the
+    // splat faces the camera.
     const vec3<T> f = (1 / S_22) * dual_conic_diag;
     const vec2<T> mean2d = vec2<T>(sum(f * M_u * M_w), sum(f * M_v * M_w));
 
-    // tangent lines x = a solve S_00 - 2 a S_02 + a^2 S_22 = 0, so the squared
-    // half width is mean2d.x^2 - S_00 / S_22 (same for y with S_11)
+    // squared half width: ((a_1 - a_2) / 2)^2 = mean2d.x^2 - a_1 a_2
+    //                                         = mean2d.x^2 - S_00 / S_22 (same for y with S_11)
     const vec2<T> S_00_11_over_S_22 = {sum(f * M_u * M_u), sum(f * M_v * M_v)};
     const vec2<T> half_extend = mean2d * mean2d - S_00_11_over_S_22;
 
