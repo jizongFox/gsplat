@@ -2457,7 +2457,8 @@ def rasterize_to_pixels_2dgs(
     )
 
     if padded_channels > 0:
-        render_colors = render_colors[..., :-padded_channels]
+        # the padding is in front (the last channel stays the depth)
+        render_colors = render_colors[..., padded_channels:]
 
     return render_colors, render_alphas, render_normals, render_distort, render_median
 
