@@ -14,6 +14,7 @@ from .cuda._wrapper import (
     isect_tiles,
     rasterize_to_pixels,
     rasterize_to_pixels_2dgs,
+    _raster_supported_channels,
     spherical_harmonics,
 )
 from .distributed import (
@@ -83,7 +84,8 @@ def rasterization(
     .. note::
         **Support N-D Features**: If `sh_degree` is None,
         the `colors` is expected to be with shape [N, D] or [C, N, D], in which D is the channel of
-        the features to be rendered. The computation is slow when D > 32 at the moment.
+        the features to be rendered. At most 64 output channels (including a rendered depth
+        channel) are supported by the rasterizer.
         If `sh_degree` is set, the `colors` is expected to be the SH coefficients with
         shape [N, K, 3] or [C, N, K, 3], where K is the number of SH bases. In this case, it is expected
         that :math:`(\\textit{sh_degree} + 1) ^ 2 \\leq K`, where `sh_degree` controls the
@@ -194,7 +196,9 @@ def rasterization(
             "antialiased". Default is "classic".
         channel_chunk: The number of channels to render in one go. Default is 32.
             If the required rendering channels are larger than this value, the rendering
-            will be done looply in chunks.
+            will be done looply in chunks. The total output still must not exceed 64
+            channels.
+            The rasterizer supports at most 64 total color/depth channels.
         distributed: Whether to use distributed rendering. Default is False. If True,
             The input Gaussians are expected to be a subset of scene in each rank, and
             the function will collaboratively render the images for all ranks.
@@ -515,6 +519,13 @@ def rasterization(
             backgrounds = torch.zeros(C, 1, device=backgrounds.device)
     else:  # RGB
         pass
+
+    max_channels = _raster_supported_channels()[-1]
+    if colors.shape[-1] > max_channels:
+        raise ValueError(
+            f"Unsupported number of color channels: {colors.shape[-1]} "
+            f"(maximum is {max_channels})"
+        )
 
     # Identify intersecting tiles
     tile_width = math.ceil(width / float(tile_size))

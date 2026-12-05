@@ -785,7 +785,7 @@ def test_isect_compact_box_invalid_conic_skip(test_data):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
-@pytest.mark.parametrize("channels", [3, 32, 128])
+@pytest.mark.parametrize("channels", [3, 5, 6, 7, 8, 9, 10, 32, 64])
 def test_rasterize_to_pixels(test_data, channels: int):
     from gsplat.cuda._torch_impl import _rasterize_to_pixels
     from gsplat.cuda._wrapper import (
@@ -819,7 +819,7 @@ def test_rasterize_to_pixels(test_data, channels: int):
     opacities = opacities.repeat(C, 1)
 
     # Identify intersecting tiles
-    tile_size = 16 if channels <= 32 else 4
+    tile_size = 16
     tile_width = math.ceil(width / float(tile_size))
     tile_height = math.ceil(height / float(tile_size))
     tiles_per_gauss, isect_ids, flatten_ids = isect_tiles(

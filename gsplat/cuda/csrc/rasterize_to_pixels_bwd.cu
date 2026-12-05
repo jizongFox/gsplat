@@ -617,25 +617,7 @@ rasterize_to_pixels_bwd_tensor(
         );
 
     switch (COLOR_DIM) {
-        __GS__CALL_(1)
-        __GS__CALL_(2)
-        __GS__CALL_(3)
-        __GS__CALL_(4)
-        __GS__CALL_(5)
-        __GS__CALL_(8)
-        __GS__CALL_(9)
-        __GS__CALL_(16)
-        __GS__CALL_(17)
-        __GS__CALL_(32)
-        __GS__CALL_(33)
-        __GS__CALL_(64)
-        __GS__CALL_(65)
-        __GS__CALL_(128)
-        __GS__CALL_(129)
-        __GS__CALL_(256)
-        __GS__CALL_(257)
-        __GS__CALL_(512)
-        __GS__CALL_(513)
+        GSPLAT_FOR_EACH_RASTER_CHANNEL(__GS__CALL_)
     default:
         AT_ERROR("Unsupported number of channels: ", COLOR_DIM);
     }

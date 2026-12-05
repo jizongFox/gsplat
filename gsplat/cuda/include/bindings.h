@@ -4,6 +4,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
 #include <tuple>
+#include "raster_channels.h"
 
 #define GSPLAT_N_THREADS 256
 
