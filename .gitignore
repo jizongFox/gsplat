@@ -125,3 +125,6 @@ data
 results
 
 !examples/benchmarks/compression/results/
+
+# LaTeX build output of docs/2DGS_TUTORIAL_CN.tex
+docs/tex_build/
