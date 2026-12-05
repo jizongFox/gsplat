@@ -6,6 +6,7 @@
 - 本文取代已删除的 `2DGS_Bounding_Box_Explanation`（英文，记号和部分结论已过时）。
 - Compact Box 的实现细节另见 `COMPACT_BOX_2DGS.md`、`COMPACT_BOX_SWEEP_CN.md`、`COMPACT_BOX_MATH.md`。
 - 文中的公式都用 float64 数值验证过；附录 C 有一个可以自己运行的小例子。
+- LaTeX 版（内容相同，带插图）：`2DGS_TUTORIAL_CN.tex`，在 `docs/` 下用 `latexmk -xelatex -outdir=tex_build 2DGS_TUTORIAL_CN.tex` 编译。
 
 ## 目录
 

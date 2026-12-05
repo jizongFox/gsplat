@@ -1,0 +1,1005 @@
+% gsplat 中的 2DGS：从原理到代码（LaTeX 版，内容与 2DGS_TUTORIAL_CN.md 相同）
+%
+% 编译（在 docs/ 下）：latexmk -xelatex -outdir=tex_build 2DGS_TUTORIAL_CN.tex
+% 需要 TeX Live 的 ctex、pgfplots、tcolorbox。系统装有 Noto CJK SC 字体时使用它，
+% 否则使用 TeX Live 自带的 Fandol 字体。
+
+\PassOptionsToPackage{obeyspaces, spaces}{url}
+\documentclass[UTF8, a4paper, 11pt, fontset=fandol]{ctexart}
+
+\IfFontExistsTF{Noto Serif CJK SC}{
+  \setCJKmainfont{Noto Serif CJK SC}
+  \setCJKsansfont{Noto Sans CJK SC}
+  \setCJKmonofont{Noto Sans CJK SC}
+}{}
+\IfFontExistsTF{DejaVu Sans Mono}{\setmonofont{DejaVu Sans Mono}[Scale=0.85]}{}
+
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath, amssymb, bm}
+\usepackage{booktabs, tabularx, array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[most]{tcolorbox}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, calc}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.16}
+\usepackage{caption}
+\usepackage[colorlinks=true, linkcolor=blue!60!black, urlcolor=blue!60!black]{hyperref}
+\urlstyle{tt}
+\renewcommand{\UrlBreaks}{\do\_\do\.\do\,\do\(\do\[\do\/\do\=\do\*\do\:}
+
+\setlist{nosep, leftmargin=1.6em}
+\linespread{1.15}
+\setlength{\emergencystretch}{3em}
+
+% 代码里的标识符（可以在 _ . , ( [ / = * : 和空格处换行）
+\DeclareUrlCommand\code{\urlstyle{tt}}
+% 标题和图注里用的版本（不能换行，但可以出现在 moving argument 中）
+\DeclareRobustCommand{\codeh}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\T}{^{\top}}
+\newcommand{\vect}[1]{\mathbf{#1}}
+\newcommand{\diag}{\operatorname{diag}}
+\newcommand{\adj}{\operatorname{adj}}
+\newcommand{\grad}[1]{\overline{#1}}
+
+\newtcolorbox{keypoint}[1][]{colback=blue!3, colframe=blue!45!black, fonttitle=\bfseries,
+  boxrule=0.5pt, arc=2pt, left=6pt, right=6pt, top=4pt, bottom=4pt, #1}
+\newtcolorbox{caveat}[1][]{colback=orange!4, colframe=orange!60!black, fonttitle=\bfseries,
+  boxrule=0.5pt, arc=2pt, left=6pt, right=6pt, top=4pt, bottom=4pt, #1}
+
+\lstdefinestyle{base}{
+  basicstyle=\ttfamily\small, columns=fullflexible, keepspaces=true,
+  breaklines=true, frame=single, rulecolor=\color{black!25},
+  backgroundcolor=\color{black!2}, xleftmargin=4pt, xrightmargin=4pt,
+  keywordstyle=\color{blue!60!black}\bfseries, commentstyle=\color{green!35!black},
+  stringstyle=\color{red!55!black}, showstringspaces=false}
+\lstset{style=base}
+
+\title{gsplat 中的 2DGS：从原理到代码}
+\author{}
+\date{对应代码：\code{dev/dc} 分支，提交 \code{71c5908}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本文讲解 gsplat 里 2D Gaussian Splatting（2DGS）的实现：一个 splat 怎样投影到屏幕、怎样决定它覆盖哪些
+tile、每个像素的权重怎样计算、梯度怎样传回去。每个公式都对应到具体的函数和变量名。文中的公式都用 float64
+数值验证过，附录~\ref{app:verify} 有一个可以自己运行的小例子。内容与 \code{docs/2DGS_TUTORIAL_CN.md} 相同。
+Compact Box 的实现细节另见 \code{COMPACT_BOX_2DGS.md}、\code{COMPACT_BOX_SWEEP_CN.md}、\code{COMPACT_BOX_MATH.md}。
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ======================================================================
+\section{文件地图与调用流程}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.42\linewidth}X@{}}
+\toprule
+文件 & 内容 \\
+\midrule
+\path{gsplat/rendering.py}：\code{rasterization_2dgs} & 入口，串起整个流程 \\
+\path{gsplat/cuda/_wrapper.py} & Python 封装和 autograd：\code{fully_fused_projection_2dgs}、\code{rasterize_to_pixels_2dgs}、\code{rasterize_to_indices_in_range_2dgs}、\code{projected_surfel_radii}；相机梯度 \code{_grad_K_2dgs_*}、\code{_v_viewmats_2dgs_*} \\
+\path{gsplat/cuda/csrc/fully_fused_projection_2dgs_fwd.cu} & 投影前向（非 packed）：射线变换、\code{means2d}、\code{radii}、\code{depths}、法向 \\
+\path{gsplat/cuda/csrc/fully_fused_projection_packed_2dgs_fwd.cu} & 投影前向（packed） \\
+\path{gsplat/cuda/csrc/fully_fused_projection_2dgs_bwd.cu}、\path{..._packed_2dgs_bwd.cu} & 投影反向 \\
+\path{gsplat/cuda/include/2dgs.cuh} & 投影反向的核心 \code{compute_ray_transforms_aabb_vjp}；常量 \code{FILTER_INV_SQUARE} \\
+\path{gsplat/cuda/csrc/isect_tiles.cu} & tile 求交、排序键、Compact Box（\code{cb_derive_q_from_ray_transform}） \\
+\path{gsplat/cuda/include/raster_alpha_2dgs.cuh} & 每个像素的 alpha（\code{surfel_alpha}）和混合（\code{surfel_blend}），两种前向 kernel 共用 \\
+\path{gsplat/cuda/csrc/rasterize_to_pixels_2dgs_fwd.cu}、\path{..._fwd_subtile.cuh} & 光栅化前向：\code{pixel} 和 \code{subtile} 两种 kernel \\
+\path{gsplat/cuda/csrc/rasterize_to_pixels_2dgs_bwd.cu} & 光栅化反向、致密化梯度 \\
+\path{gsplat/cuda/csrc/projected_surfel_radii.cu} & 独立的工具函数：用局部线性近似估计长轴半径 \\
+\path{gsplat/cuda/_torch_impl_2dgs.py} & 纯 PyTorch 参考实现，测试用 \\
+\path{gsplat/utils.py}：\code{depth_to_normal} & 由深度图求表面法向 \\
+\path{examples/simple_trainer_2dgs.py} & 训练示例 \\
+\path{tests/test_2dgs.py}、\path{tests/test_2dgs_subtile.py} & 测试 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+图~\ref{fig:pipeline} 是 \code{rasterization_2dgs} 的调用流程。
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners=2pt, fill=blue!4, text width=0.82\linewidth, align=left,
+              inner sep=5pt, font=\small},
+  arr/.style={-{Stealth[length=2.2mm]}, thick}]
+\node[box] (a) {\textbf{入口}\quad \code{rasterization_2dgs(means, quats, scales, opacities, colors, viewmats, Ks, ...)}};
+\node[box, below=5mm of a] (b) {\textbf{投影}\quad \code{fully_fused_projection_2dgs}\\
+  每个（相机, splat）一个线程，输出 \code{radii}、\code{means2d}、\code{depths}、\code{ray_transforms}、\code{normals}（第~\ref{sec:ray}、\ref{sec:ellipse} 节）};
+\node[box, below=5mm of b] (c) {\textbf{tile 求交}\quad \code{isect_tiles}（可选 Compact Box）、\code{isect_offset_encode}\\
+  每个 splat 覆盖哪些 tile；按（相机, tile, 中心深度）排序；每个 tile 在列表中的起点（第~\ref{sec:tiles} 节）};
+\node[box, below=5mm of c] (d) {\textbf{准备颜色}\\
+  \code{sh_degree} 不为 None 时用球谐函数求颜色（再加 0.5）；深度模式下把 \code{depths} 拼到 \code{colors} 的最后一个通道};
+\node[box, below=5mm of d] (e) {\textbf{光栅化}\quad \code{rasterize_to_pixels_2dgs}\\
+  每个 tile 一个 block，每个像素一个线程，输出 \code{render_colors}、\code{render_alphas}、\code{render_normals}、\code{render_distort}、\code{render_median}（第~\ref{sec:raster} 节）};
+\node[box, below=5mm of e] (f) {\textbf{后处理}\\
+  \code{"ED"} 模式把深度除以 alpha；\code{"RGB+D"}、\code{"RGB+ED"} 时用 \code{depth_to_normal} 得到 \code{surf_normals}；\code{normals_coordinate="world"} 时把法向转到世界系（第~\ref{sec:api} 节）};
+\draw[arr] (a) -- (b); \draw[arr] (b) -- (c); \draw[arr] (c) -- (d);
+\draw[arr] (d) -- (e); \draw[arr] (e) -- (f);
+\end{tikzpicture}
+\caption{\codeh{rasterization_2dgs} 的调用流程}
+\label{fig:pipeline}
+\end{figure}
+
+% ======================================================================
+\section{记号约定}\label{sec:notation}
+
+本文沿用代码的约定：\textbf{splat 平面上用 $(u, v)$，屏幕（像素）上用 $(x, y)$}。
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.27\linewidth}X>{\raggedright\arraybackslash}p{0.27\linewidth}@{}}
+\toprule
+记号 & 含义 & 代码中的名字 \\
+\midrule
+$(u, v)$，$\vect{q} = (u, v, 1)\T$ & splat 切平面上的局部坐标（单位是 $\sigma$）及其齐次坐标 & — \\
+$(x, y)$，$\vect{p} = (x, y, 1)\T$ & 像素坐标；第 $i$ 行第 $j$ 列像素的中心是 $(p_x, p_y) = (j + 0.5,\ i + 0.5)$ & \code{px}、\code{py} \\
+$R$、$\vect{t}$ & 相机的 world-to-camera 旋转、平移 & \code{viewmats[:3, :3]}、\code{viewmats[:3, 3]} \\
+$K$ & 内参 $\begin{bmatrix} f_x & 0 & c_x \\ 0 & f_y & c_y \\ 0 & 0 & 1 \end{bmatrix}$ & \code{Ks} \\
+$\vect{t}_u, \vect{t}_v, \vect{t}_w$ & splat 的两个切向量和法向（世界系，单位向量） & \code{quat_to_rotmat(quat)} 的三列 \\
+$s_u$、$s_v$ & 两个切向的尺度 & \code{scales[0]}、\code{scales[1]}（\code{scales[2]} 不使用） \\
+$\vect{p}_k$ & splat 中心（世界系） & \code{means} \\
+$\vect{p}_c = R\vect{p}_k + \vect{t}$，$z_c$ & splat 中心（相机系）及其深度 & \code{mean_c}；输出 \code{depths} \\
+$U = [R s_u \vect{t}_u \mid R s_v \vect{t}_v \mid \vect{p}_c]$ & 从 $(u, v, 1)$ 到相机系 & \code{uv_to_cam} \\
+$M = K U$ & 射线变换（$3 \times 3$） & \code{ray_transform}；输出 \code{ray_transforms} \\
+$M_u$、$M_v$、$M_w$ & $M$ 的三行（行向量），也记作 $M_0, M_1, M_2$ & \code{M_u}、\code{M_v}、\code{M_w} \\
+$\vect{d} = (1, 1, -1)$，$C = \diag(\vect{d})$ & 单位圆用到的对角矩阵 & \code{dual_conic_diag} \\
+$S = M C M\T$ & 屏幕椭圆的对偶二次曲线，元素 $S_{ij}$ & \code{S_22} 等 \\
+$\vect{c} = (x_c, y_c)$ & 屏幕椭圆的中心 & \code{mean2d}；输出 \code{means2d} \\
+$\Sigma$ & 屏幕椭圆的 $2 \times 2$ “协方差”（本文引入；代码只算了对角线） & \code{half_extend} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+$M_{ij}$ 指 $M$ 的第 $i$ 行第 $j$ 列（下标从 0 开始），和数学、PyTorch 的习惯一致；注意它和 GLM 里
+\code{m[i][j]}（第 $i$ 列第 $j$ 行）正好相反，见附录~\ref{app:glm}。$\times$ 表示叉积。
+
+% ======================================================================
+\section{splat 的几何：带高斯权重的圆盘}\label{sec:geometry}
+
+一个 2DGS splat（也叫 surfel）是空间中的一个平面圆盘：
+\begin{equation}
+  P(u, v) = \vect{p}_k + u\, s_u \vect{t}_u + v\, s_v \vect{t}_v, \qquad
+  G(u, v) = \exp\!\Big(-\frac{u^2 + v^2}{2}\Big).
+\end{equation}
+$P(u, v)$ 是 splat 平面上的点（世界系），$G(u, v)$ 是这个点的高斯权重。
+
+\begin{itemize}
+\item \code{quat_to_rotmat} 会先把四元数归一化，所以 $\vect{t}_u, \vect{t}_v, \vect{t}_w$ 是两两正交的单位向量。
+  乘上尺度以后，$s_u \vect{t}_u$ 和 $s_v \vect{t}_v$ 一般不再是单位长度。
+\item 在 $(u, v)$ 坐标里 $\sigma$ 就是 1：$u^2 + v^2 = 1$ 是 $1\sigma$ 圆，$u^2 + v^2 = 9$ 是 $3\sigma$ 圆。
+  圆盘在世界里的实际大小由 $s_u, s_v$ 决定，所以实际上是一个椭圆盘。
+\item 法向是 $\vect{t}_w$，只用来输出法向，不影响位置和权重。投影时把它转到相机系，即 $R\vect{t}_w$；
+  如果它背向相机就取反，判断条件是 $(-R\vect{t}_w) \cdot \vect{p}_c \le 0$（相机在原点，$-\vect{p}_c$ 指向相机）。
+\item 和 3DGS 的区别：3DGS 投影的是三维椭球的协方差，用透视投影的雅可比矩阵做线性近似。2DGS 的 splat
+  是平面，像素的权重通过“像素射线与 splat 平面求交”精确计算（第~\ref{sec:intersect} 节），没有线性近似。
+\end{itemize}
+
+% ======================================================================
+\section{射线变换（ray transform）}\label{sec:ray}
+
+\subsection{从 \texorpdfstring{$(u, v)$}{(u, v)} 到像素}
+
+在相机系里，splat 上的点是
+\begin{equation}
+  \vect{q}_{\mathrm{cam}} = u\, R s_u \vect{t}_u + v\, R s_v \vect{t}_v + \vect{p}_c = U \vect{q},
+  \qquad U = \big[\, R s_u \vect{t}_u \;\big|\; R s_v \vect{t}_v \;\big|\; R\vect{p}_k + \vect{t} \,\big].
+\end{equation}
+再乘以 $K$，得到像素的齐次坐标：
+\begin{equation}\label{eq:ray}
+  \begin{pmatrix} x z \\ y z \\ z \end{pmatrix} = K \vect{q}_{\mathrm{cam}} = M \vect{q},
+  \qquad
+  M = K U = \big[\, K R s_u \vect{t}_u \;\big|\; K R s_v \vect{t}_v \;\big|\; K (R\vect{p}_k + \vect{t}) \,\big].
+\end{equation}
+这个 $3 \times 3$ 矩阵 $M$ 就是\textbf{射线变换}。
+
+\paragraph{按列看} 前两列是两个（带尺度的）切向量的像，第三列是 splat 中心的像。令 $(u, v) = (0, 0)$，
+就得到中心点的投影 $(M_{02} / M_{22},\ M_{12} / M_{22})$。
+
+\paragraph{按行看}
+\begin{equation}
+  M_u \vect{q} = x z, \quad M_v \vect{q} = y z, \quad M_w \vect{q} = z,
+  \qquad x = \frac{M_u \vect{q}}{M_w \vect{q}}, \quad y = \frac{M_v \vect{q}}{M_w \vect{q}}.
+\end{equation}
+$K$ 的第三行是 $(0, 0, 1)$，所以 $M_w$ 就是三列各自在相机系里的 $z$ 分量：
+\begin{equation}
+  M_w = \big( (R s_u \vect{t}_u)_z,\ (R s_v \vect{t}_v)_z,\ z_c \big).
+\end{equation}
+特别地，$M_{22} = z_c$，也就是输出的 \code{depths}。
+
+\subsection{代码}
+
+\code{fully_fused_projection_2dgs_fwd.cu}（packed 版本相同），这里把 \code{diag(...)} 简写了：
+\begin{lstlisting}[language=C++]
+mat3<T> RS_camera = R * quat_to_rotmat<T>(quat) * diag(s_u, s_v, 1);  // [R s_u t_u | R s_v t_v | R t_w]
+mat3<T> uv_to_cam = mat3<T>(RS_camera[0], RS_camera[1], mean_c);
+mat3<T> K = glm::transpose(
+    mat3<T>(Ks[0], 0.0  , Ks[2],
+            0.0  , Ks[4], Ks[5],
+            0.0  , 0.0  , 1.0));
+mat3<T> ray_transform = K * uv_to_cam;
+const vec3<T> M_u = glm::row(ray_transform, 0);
+const vec3<T> M_v = glm::row(ray_transform, 1);
+const vec3<T> M_w = glm::row(ray_transform, 2);
+\end{lstlisting}
+GLM 是列主序的，所以构造 $K$ 时先按纸上的样子逐行写出，再 \code{glm::transpose}，见附录~\ref{app:glm}。
+$K$ 只读取 $f_x, f_y, c_x, c_y$，\code{Ks} 里的其他元素（比如 skew）被忽略。
+
+\subsection{存储}
+
+输出 \code{ray_transforms} 的形状是 \code{[C, N, 3, 3]}（packed 时是 \code{[nnz, 3, 3]}），按 row-major 存
+$M$ 本身：\code{ray_transforms[..., 0, :]} 是 $M_u$，\code{[..., 1, :]} 是 $M_v$，\code{[..., 2, :]} 是 $M_w$。
+CUDA kernel 里用 \code{g * 9 + 0..2} 读 $M_u$，\code{g * 9 + 3..5} 读 $M_v$，\code{g * 9 + 6..8} 读 $M_w$。
+
+注意：PyTorch 参考实现 \code{_fully_fused_projection_2dgs} 返回的是 $M\T$，测试里会 \code{permute} 回来。
+
+\subsection{投影阶段的剔除}\label{sec:cull}
+
+满足下面任一条件时 \code{radii = 0}，这个（相机, splat）对在后续步骤中被跳过：
+\begin{itemize}
+\item $z_c$ 不在 \code{[near_plane, far_plane]} 内；
+\item $S_{22} = 0$（见第~\ref{sec:s22} 节）；
+\item \code{radius <= radius_clip}；
+\item 包围盒 $[\text{\code{means2d}} \pm \text{\code{radius}}]$ 完全在图像外。
+\end{itemize}
+非 packed 模式下，被剔除条目的 \code{means2d}、\code{ray_transforms}、\code{normals} 不会被写入，内容是
+未初始化的内存（\code{depths} 初始化为 0）。只应读取 \code{radii > 0} 的条目。
+
+% ======================================================================
+\section{屏幕上的椭圆：中心、包围盒、长短轴}\label{sec:ellipse}
+
+splat 的 $1\sigma$ 圆 $u^2 + v^2 = 1$ 投影到屏幕上，一般是一个椭圆。为了决定 splat 覆盖哪些 tile，需要知道
+这个椭圆的中心和包围盒。
+
+\subsection{先看一个例子}\label{sec:example}
+
+取 $K = I$，splat 正对相机，中心在相机系的 $(1, 0, 2)$，两个（带尺度的）切向量是 $(0.5, 0, 0)$ 和 $(0, 0.5, 0)$：
+\begin{equation}
+  M = \begin{bmatrix} 0.5 & 0 & 1 \\ 0 & 0.5 & 0 \\ 0 & 0 & 2 \end{bmatrix},
+  \qquad
+  x = \frac{M_u \vect{q}}{M_w \vect{q}} = \frac{0.5 u + 1}{2}.
+\end{equation}
+问题：屏幕上的竖直线 $x = a$，对应 splat 平面上的哪些点？
+\begin{equation}
+  \frac{0.5 u + 1}{2} = a \quad\Longrightarrow\quad u = 4a - 2.
+\end{equation}
+在 splat 平面上，这也是一条竖直线。它碰到单位圆的边，当且仅当 $u = \pm 1$，即 $a = 0.25$ 或 $0.75$。
+所以椭圆在屏幕上的 $x$ 范围是 $[0.25, 0.75]$：中心 $0.5$，半宽 $0.25$（图~\ref{fig:pullback}）。
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=1.25, >=Stealth]
+  % splat plane
+  \begin{scope}
+    \draw[->, gray] (-1.7, 0) -- (1.8, 0) node[right, black] {$u$};
+    \draw[->, gray] (0, -1.5) -- (0, 1.6) node[above, black] {$v$};
+    \draw[thick, blue!70!black] (0, 0) circle (1);
+    \draw[dashed, red!70!black] (-1, -1.4) -- (-1, 1.4) node[above, font=\small] {$u = -1$};
+    \draw[dashed, red!70!black] (1, -1.4) -- (1, 1.4) node[above, font=\small] {$u = 1$};
+    \node[font=\small] at (0, -1.85) {splat 平面：$1\sigma$ 圆与拉回后的直线};
+  \end{scope}
+  % arrow
+  \draw[->, thick] (2.2, 0.2) -- node[above, font=\small] {$M$} (3.2, 0.2);
+  % screen (scaled by 4 for readability)
+  \begin{scope}[shift={(4.6, 0)}, xscale=4, yscale=4]
+    \draw[->, gray] (-0.05, 0) -- (0.95, 0) node[right, black] {$x$};
+    \draw[->, gray] (0, -0.37) -- (0, 0.4) node[above, black] {$y$};
+    \draw[thick, blue!70!black] (0.5, 0) ellipse (0.25 and 0.25);
+    \draw[dashed, red!70!black] (0.25, -0.35) -- (0.25, 0.35) node[above, font=\small] {$x = 0.25$};
+    \draw[dashed, red!70!black] (0.75, -0.35) -- (0.75, 0.35) node[above, font=\small] {$x = 0.75$};
+    \fill (0.5, 0) circle (0.012);
+    \node[font=\small] at (0.45, -0.46) {屏幕：投影后的椭圆与两条竖直切线};
+  \end{scope}
+\end{tikzpicture}
+\caption{第~\ref{sec:example} 节的例子：屏幕上的竖直线 $x = a$ 拉回 splat 平面是 $u = 4a - 2$；
+它与单位圆相切时，$x = a$ 就是椭圆的左、右边界。}
+\label{fig:pullback}
+\end{figure}
+
+\begin{keypoint}
+思路：\textbf{把屏幕上的直线“拉回”到 splat 平面，看它是否和单位圆相切。}
+\end{keypoint}
+
+\subsection{一般情况：把屏幕直线拉回 splat 平面}\label{sec:pullback}
+
+屏幕上的竖直线 $x = a$：
+\begin{equation}
+  x = a \iff M_u \vect{q} = a\, M_w \vect{q} \iff (M_u - a M_w)\, \vect{q} = 0 .
+\end{equation}
+记 $\vect{m} = M_u - a M_w$（一个 3 维向量），上式就是 splat 平面上的一条直线 $m_0 u + m_1 v + m_2 = 0$。
+原点到它的距离是 $|m_2| / \sqrt{m_0^2 + m_1^2}$；直线和单位圆相切，就是这个距离等于 1：
+\begin{equation}
+  m_0^2 + m_1^2 - m_2^2 = 0 \iff \sum_k d_k m_k^2 = 0, \qquad \vect{d} = (1, 1, -1).
+\end{equation}
+把 $m_k = M_{uk} - a M_{wk}$ 代进去展开：
+\begin{align}
+  \sum_k d_k (M_{uk} - a M_{wk})^2
+  &= \sum_k d_k M_{uk}^2 - 2a \sum_k d_k M_{uk} M_{wk} + a^2 \sum_k d_k M_{wk}^2 \nonumber \\
+  &= S_{00} - 2a\, S_{02} + a^2 S_{22} = 0, \label{eq:quad}
+\end{align}
+其中
+\begin{equation}\label{eq:S}
+  S_{ij} = \sum_k d_k M_{ik} M_{jk} = M_{i0} M_{j0} + M_{i1} M_{j1} - M_{i2} M_{j2},
+\end{equation}
+下标 $i, j = 0, 1, 2$ 分别对应 $M_u, M_v, M_w$。代码写作 \code{sum(dual_conic_diag * M_i * M_j)}：GLM 里
+\code{vec3 * vec3} 是逐元素相乘，\code{sum} 再把三个分量加起来。
+
+用第~\ref{sec:example} 节的例子检查：$S_{00} = 0.5^2 + 0^2 - 1^2 = -0.75$，
+$S_{02} = 0.5 \cdot 0 + 0 \cdot 0 - 1 \cdot 2 = -2$，$S_{22} = -4$。
+方程是 $-0.75 + 4a - 4a^2 = 0$，两个根正是 $0.25$ 和 $0.75$。
+
+\subsection{韦达定理：不解方程，直接得到中心和半宽}\label{sec:vieta}
+
+一元二次方程 $A a^2 + B a + C = 0$（$A \ne 0$）的两个根 $a_1, a_2$ 满足
+\begin{equation}
+  a_1 + a_2 = -\frac{B}{A}, \qquad a_1 a_2 = \frac{C}{A}.
+\end{equation}
+证明：有两个根时 $A a^2 + B a + C = A (a - a_1)(a - a_2) = A a^2 - A (a_1 + a_2) a + A a_1 a_2$，
+比较一次项和常数项的系数即可。由此还能得到两根距离的一半：
+\begin{equation}
+  \Big(\frac{a_1 - a_2}{2}\Big)^2 = \Big(\frac{a_1 + a_2}{2}\Big)^2 - a_1 a_2 .
+\end{equation}
+
+式~\eqref{eq:quad} 按次数排好是 $S_{22} a^2 - 2 S_{02} a + S_{00} = 0$，即 $A = S_{22}$、$B = -2S_{02}$、
+$C = S_{00}$。它的两个根是椭圆左、右两条竖直切线的位置。椭圆关于中心对称，所以
+\begin{equation}\label{eq:center}
+  x_c = \frac{a_1 + a_2}{2} = \frac{S_{02}}{S_{22}}, \qquad
+  \Big(\frac{a_1 - a_2}{2}\Big)^2 = x_c^2 - \frac{S_{00}}{S_{22}} .
+\end{equation}
+$y$ 方向用水平线 $y = b$，把 $M_u$ 换成 $M_v$ 即可：
+$y_c = S_{12} / S_{22}$，半高的平方 $= y_c^2 - S_{11} / S_{22}$。
+
+例子：$x_c = (-2)/(-4) = 0.5$，半宽的平方 $= 0.25 - (-0.75)/(-4) = 0.0625$，半宽 $0.25$，与第~\ref{sec:example} 节一致。
+整个过程没有真正解出 $a_1, a_2$，只用到了两根之和与两根之积。
+
+\subsection{对应的代码}
+
+\code{fully_fused_projection_2dgs_fwd.cu}（有删减）：
+\begin{lstlisting}[language=C++]
+const vec3<T> dual_conic_diag = vec3<T>(1.0f, 1.0f, -1.0f);
+const T S_22 = sum(dual_conic_diag * M_w * M_w);
+if (S_22 == 0.0f) { radii[idx] = 0; return; }
+
+const vec3<T> f = (1 / S_22) * dual_conic_diag;                          // divide by S_22 first
+const vec2<T> mean2d = vec2<T>(sum(f * M_u * M_w), sum(f * M_v * M_w));  // (S_02, S_12) / S_22
+const vec2<T> S_00_11_over_S_22 = {sum(f * M_u * M_u), sum(f * M_v * M_v)};
+const vec2<T> half_extend = mean2d * mean2d - S_00_11_over_S_22;         // squared half extents
+const T radius = 3.f * sqrt(max(1e-4, max(half_extend.x, half_extend.y)));
+\end{lstlisting}
+注意 \code{half_extend} 存的是\textbf{平方}。
+
+\subsection{矩阵形式：对偶二次曲线 \texorpdfstring{$S$}{S}}\label{sec:dual}
+
+把“竖直线”推广到任意屏幕直线 $\vect{l} = (l_0, l_1, l_2)$，它表示 $l_0 x + l_1 y + l_2 = 0$。
+屏幕点 $\vect{p} \propto M\vect{q}$，所以
+\begin{equation}
+  \vect{l}\T (M \vect{q}) = (M\T \vect{l})\T \vect{q},
+\end{equation}
+也就是说，屏幕直线 $\vect{l}$ 拉回到 splat 平面是直线 $\vect{m} = M\T \vect{l} = l_0 M_u + l_1 M_v + l_2 M_w$。
+把相切条件 $\vect{m}\T C \vect{m} = 0$ 代回屏幕：
+\begin{equation}\label{eq:dual}
+  \vect{l}\T (M C M\T) \vect{l} = 0 \iff \vect{l}\T S \vect{l} = 0, \qquad S = M C M\T, \quad C = \diag(1, 1, -1).
+\end{equation}
+
+\begin{keypoint}
+$S$ 把“拉回 splat 平面，再判断是否和单位圆相切”打包成了一个 $3 \times 3$ 矩阵：对任意屏幕直线 $\vect{l}$，
+只要看 $\vect{l}\T S \vect{l}$ 是否为 0。竖直线 $x = a$ 就是 $\vect{l} = (1, 0, -a)$，代入正好得到式~\eqref{eq:quad}。
+\end{keypoint}
+
+\begin{itemize}
+\item $S$ 叫屏幕椭圆的\textbf{对偶二次曲线}（dual conic）：它描述哪些\textbf{直线}和椭圆相切，而不是哪些
+  \textbf{点}在椭圆上。
+\item 单位圆的点方程是 $\vect{q}\T C \vect{q} = 0$，即 $u^2 + v^2 - 1 = 0$；它的对偶二次曲线是 $C^{-1}$。
+  因为 $C^{-1} = C$，两者恰好是同一个矩阵，所以代码里只有一个 \code{dual_conic_diag}；但在 $S = M C M\T$ 里，
+  它作用的是直线的系数。
+\item 屏幕椭圆的点方程是 $\vect{p}\T (M^{-\top} C M^{-1}) \vect{p} = 0$，需要求 $M$ 的逆；对偶形式只需要
+  $M$ 本身，所以代码用 $S$。两者的关系是 $M^{-\top} C M^{-1} \propto \adj(S) \propto S^{-1}$
+  （$\adj$ 是伴随矩阵），第~\ref{sec:complete} 节会用到。
+\end{itemize}
+
+\subsection{\texorpdfstring{$S_{22}$}{S22} 的含义与退化}\label{sec:s22}
+
+\begin{equation}
+  S_{22} = (R s_u \vect{t}_u)_z^2 + (R s_v \vect{t}_v)_z^2 - z_c^2 .
+\end{equation}
+$1\sigma$ 圆上各点的深度是 $z_c + u (R s_u \vect{t}_u)_z + v (R s_v \vect{t}_v)_z$，取值范围是
+$z_c \pm \sqrt{(R s_u \vect{t}_u)_z^2 + (R s_v \vect{t}_v)_z^2}$。所以：
+\begin{itemize}
+\item $S_{22} < 0$：整个 $1\sigma$ 圆都在相机前方（$z > 0$），投影是椭圆。这是正常情况。
+\item $S_{22} = 0$：圆刚好碰到 $z = 0$ 平面（过相机光心、平行于成像面），投影无界，式~\eqref{eq:quad} 也退化了。
+  代码令 \code{radii = 0}。测试 \code{test_projection_2dgs_degenerate_surfel_has_zero_radius} 构造的就是这种情况：
+  $M_w = (2, 0, 2)$，$4 + 0 - 4 = 0$。
+\item $S_{22} > 0$：圆跨过了 $z = 0$ 平面，投影是双曲线，按上面公式算出的“包围盒”没有意义。代码目前只判断
+  $S_{22} = 0$，没有专门剔除这种情况。
+\end{itemize}
+
+\subsection{\texorpdfstring{\codeh{means2d}}{means2d} 是椭圆中心，不是 splat 中心点的投影}\label{sec:tilted}
+
+看一个倾斜的例子：$K = I$，splat 中心在 $(0, 0, 2)$，第一个切向量向深度方向倾斜 $60^\circ$，
+$s_u \vect{t}_u = (0.5, 0, 0.866)$，$s_v \vect{t}_v = (0, 1, 0)$：
+\begin{equation}
+  M_u = (0.5, 0, 0), \quad M_v = (0, 1, 0), \quad M_w = (0.866, 0, 2),
+  \qquad x(\theta) = \frac{0.5 \cos\theta}{0.866 \cos\theta + 2}.
+\end{equation}
+沿 $1\sigma$ 圆 $(u, v) = (\cos\theta, \sin\theta)$：
+\begin{itemize}
+\item $\theta = \pi$（这一侧离相机更近）：$x = -0.5 / 1.134 = -0.441$；
+\item $\theta = 0$（这一侧离相机更远）：$x = 0.5 / 2.866 = 0.174$；
+\item 椭圆中心 $x_c = (-0.441 + 0.174)/2 = -0.133$；用公式 $S_{02} / S_{22} = 0.433 / (-3.25) = -0.133$；
+\item 中心点的投影 $M_{02} / M_{22} = 0 / 2 = 0$。
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.62\linewidth, axis equal image, axis lines=middle,
+  xmin=-0.62, xmax=0.42, ymin=-0.72, ymax=0.8,
+  xlabel={$x$}, ylabel={$y$}, xlabel style={anchor=west}, ylabel style={anchor=south},
+  xtick=\empty, ytick=\empty, clip=false]
+  \addplot[domain=0:360, samples=200, thick, blue!70!black, variable=\t]
+    ({0.5*cos(t)/(0.8660254*cos(t)+2)}, {sin(t)/(0.8660254*cos(t)+2)});
+  \addplot[dashed, red!70!black] coordinates {(-0.4409, -0.65) (-0.4409, 0.65)};
+  \addplot[dashed, red!70!black] coordinates {(0.1745, -0.65) (0.1745, 0.65)};
+  \node[font=\footnotesize, red!60!black, anchor=south] at (axis cs:-0.4409, 0.66) {$x = -0.441$};
+  \node[font=\footnotesize, red!60!black, anchor=south] at (axis cs:0.1745, 0.66) {$x = 0.174$};
+  \addplot[only marks, mark=*, mark size=1.6pt, black] coordinates {(-0.1332, 0)};
+  \addplot[only marks, mark=x, mark size=3pt, thick, orange!80!black] coordinates {(0, 0)};
+  \draw[-{Stealth[length=1.6mm]}, black!70] (axis cs:-0.66, -0.42) node[anchor=east, font=\footnotesize, black] {椭圆中心 $x_c = -0.133$} -- (axis cs:-0.14, -0.015);
+  \draw[-{Stealth[length=1.6mm]}, orange!70!black] (axis cs:0.46, -0.42) node[anchor=west, font=\footnotesize] {中心点投影 $x = 0$} -- (axis cs:0.01, -0.015);
+\end{axis}
+\end{tikzpicture}
+\caption{第~\ref{sec:tilted} 节的倾斜例子。虚线是左右两条竖直切线；黑点是它们的中点，即
+\codeh{means2d}；叉号是 splat 中心点的投影。近处一侧（左）被放大得更多。}
+\label{fig:tilted}
+\end{figure}
+
+透视下，离相机近的一半被放大得更多，椭圆中心向近处偏（图~\ref{fig:tilted}）。只有 splat 正对相机时（$M_w$
+的前两个分量为 0，比如第~\ref{sec:example} 节的例子），椭圆中心才和中心点的投影重合。
+
+包围盒要紧贴椭圆，所以 \code{means2d} 取的是椭圆中心。需要留意：光栅化里的屏幕空间低通项以 \code{means2d}
+（椭圆中心）为中心（第~\ref{sec:alpha} 节），而致密化梯度对应的是中心点的投影（第~\ref{sec:densify} 节）。
+
+\subsection{半径 \texorpdfstring{\codeh{radius}}{radius} 与“\texorpdfstring{$3\sigma$}{3σ}”}\label{sec:radius}
+
+\begin{equation}
+  \text{\code{radius}} = 3 \sqrt{\max(\text{\code{half_extend.x}},\ \text{\code{half_extend.y}})}, \qquad
+  \text{\code{radii}} = \lceil \text{\code{radius}} \rceil,
+\end{equation}
+其中根号内有下限 $10^{-4}$（即半径至少 0.03 像素）。tile 求交时用的是以 \code{means2d} 为中心、半边长为
+\code{radius} 的正方形。这里有三处近似：
+\begin{enumerate}
+\item \textbf{取较大的一个，得到正方形}：它包住了 $1\sigma$ 椭圆放大 3 倍后的轴对齐包围盒，但没有利用椭圆的方向。
+\item \textbf{“$1\sigma$ 椭圆绕中心放大 3 倍”不等于“$3\sigma$ 圆的投影”}：透视下，$3\sigma$ 圆的投影不是
+  $1\sigma$ 椭圆的等比放大，近处一侧会大出更多。以第~\ref{sec:tilted} 节的例子来说，$3\sigma$ 圆上的最小深度是
+  $2 - 3 \times 0.866 = -0.60 < 0$，$3\sigma$ 圆已经跨到相机后方了。对远处的小 splat，这个近似很好。
+\item \textbf{在 $3\sigma$ 处截断}：像素被跳过的条件是 $\text{opacity} \cdot e^{-r^2/2} < 1/255$。opacity 接近 1 时，
+  splat 最远能影响到 $r = \sqrt{2 \ln 255} \approx 3.33\sigma$，所以 $3\sigma$ 的包围盒会切掉 $3\sigma$ 到
+  $3.33\sigma$ 之间很弱的一圈（3DGS 也一样）。
+\end{enumerate}
+
+\subsection{长轴与短轴}\label{sec:axes}
+
+代码没有直接计算长轴和短轴，但用同样的方法很容易得到。
+
+\paragraph{任意方向的切线} 取一个单位方向 $\vect{n} = (n_0, n_1)$，与它垂直的屏幕直线是 $n_0 x + n_1 y = a$，即
+$\vect{l} = (n_0, n_1, -a)$。代入 $\vect{l}\T S \vect{l} = 0$，再用韦达定理：
+\begin{equation}
+  \text{两条切线的中点} = \vect{n}\T\vect{c}, \qquad
+  \text{半宽}^2(\vect{n}) = (\vect{n}\T\vect{c})^2 - \frac{\vect{n}\T S_{2\times2}\, \vect{n}}{S_{22}} = \vect{n}\T \Sigma\, \vect{n},
+\end{equation}
+\begin{equation}\label{eq:sigma}
+  \Sigma = \vect{c}\vect{c}\T - \frac{S_{2\times2}}{S_{22}}, \qquad
+  S_{2\times2} = \begin{bmatrix} S_{00} & S_{01} \\ S_{01} & S_{11} \end{bmatrix}.
+\end{equation}
+$\Sigma$ 就是屏幕椭圆的“协方差”：椭圆方程是 $(\vect{p} - \vect{c})\T \Sigma^{-1} (\vect{p} - \vect{c}) = 1$。逐项写出来：
+\begin{equation}
+  \Sigma_{00} = x_c^2 - \frac{S_{00}}{S_{22}}, \qquad
+  \Sigma_{11} = y_c^2 - \frac{S_{11}}{S_{22}}, \qquad
+  \Sigma_{01} = x_c y_c - \frac{S_{01}}{S_{22}}.
+\end{equation}
+前两项就是代码里的 \code{half_extend.x}、\code{half_extend.y}；$\Sigma_{01}$ 代码没有算
+（$S_{01}$ = \code{sum(dual_conic_diag * M_u * M_v)}）。
+
+\paragraph{长短轴} 半宽最大的方向是长轴，最小的方向是短轴。对称矩阵的 $\vect{n}\T\Sigma\vect{n}$ 在单位向量上的
+最大、最小值就是它的两个特征值，所以
+\begin{equation}
+  \lambda_{1,2} = \frac{\Sigma_{00} + \Sigma_{11}}{2} \pm \sqrt{\Big(\frac{\Sigma_{00} - \Sigma_{11}}{2}\Big)^2 + \Sigma_{01}^2},
+  \qquad
+  \theta = \tfrac{1}{2} \operatorname{atan2}(2\Sigma_{01},\ \Sigma_{00} - \Sigma_{11}),
+\end{equation}
+半长轴 $= \sqrt{\lambda_1}$，半短轴 $= \sqrt{\lambda_2}$，$\theta$ 是长轴与 $x$ 轴的夹角。
+
+\paragraph{例子} 半长轴 2、半短轴 1、旋转 $45^\circ$ 的椭圆，$\Sigma = \begin{bmatrix} 2.5 & 1.5 \\ 1.5 & 2.5 \end{bmatrix}$
+（图~\ref{fig:axes}）。轴对齐包围盒只看对角线，半宽 $=$ 半高 $= \sqrt{2.5} \approx 1.58$，既不是 2 也不是 1。
+特征值 $2.5 \pm \sqrt{0 + 1.5^2}$ 即 4 和 1，所以两个半轴是 2 和 1；夹角 $\tfrac12 \operatorname{atan2}(3, 0) = 45^\circ$。
+交叉项 $\Sigma_{01}$ 决定了椭圆的倾斜，只看包围盒得不到长短轴。
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.95, >=Stealth]
+  \draw[->, gray] (-2.4, 0) -- (2.5, 0) node[right, black] {$x$};
+  \draw[->, gray] (0, -2.2) -- (0, 2.3) node[above, black] {$y$};
+  \draw[dashed, red!70!black] (-1.581, -1.581) rectangle (1.581, 1.581);
+  \draw[thick, blue!70!black, rotate=45] (0, 0) ellipse (2 and 1);
+  \draw[->, thick, black!70, rotate=45] (0, 0) -- (2, 0) node[midway, below right, font=\small] {2};
+  \draw[->, thick, black!70, rotate=45] (0, 0) -- (0, 1) node[midway, below left, font=\small] {1};
+  \node[font=\small, red!60!black, anchor=west] at (1.65, 1.45) {半宽 $\sqrt{2.5} \approx 1.58$};
+\end{tikzpicture}
+\caption{第~\ref{sec:axes} 节的例子：倾斜椭圆的轴对齐包围盒（虚线）看不出长短轴。}
+\label{fig:axes}
+\end{figure}
+
+\paragraph{代码里哪些地方用到了椭圆的形状}
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}lXX@{}}
+\toprule
+位置 & 用到了什么 & 得到什么 \\
+\midrule
+投影阶段的 \code{radius} & $\Sigma$ 的对角线 & 正方形包围盒 \\
+Compact Box（第~\ref{sec:cb} 节） & 完整的 $\Sigma^{-1}$，含交叉项 & 倾斜的椭圆和 tile 逐个求交 \\
+\code{projected_surfel_radii} & splat 中心处的局部线性近似 $J J\T$ & 近似的长轴半径 $3\sqrt{\lambda_{\max}}$ \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\code{projected_surfel_radii}（\path{projected_surfel_radii.cu}）是一个单独导出的工具函数，
+\code{rasterization_2dgs} 不调用它。它用 $(x, y)$ 对 $(u, v)$ 在 splat 中心处的雅可比矩阵 $J$ 近似屏幕椭圆，
+$\Sigma \approx J J\T$（中心坐标会先被限制在图像附近）。splat 正对相机时投影是仿射的，这个近似是精确的；
+splat 倾斜时它和精确的 $\Sigma$ 不同。
+
+\subsection{另一条路：点方程与配方}\label{sec:complete}
+
+也可以从点方程出发，Compact Box 用的就是这条路。由第~\ref{sec:dual} 节，屏幕椭圆的点方程矩阵
+$Q_{\mathrm{pt}} \propto \adj(S)$（$\adj(S) = \det(S)\, S^{-1}$）。把它分块：
+\begin{equation}
+  Q_{\mathrm{pt}} = \begin{bmatrix} A & \vect{b} \\ \vect{b}\T & c_{22} \end{bmatrix}, \qquad
+  \vect{r}\T A \vect{r} + 2 \vect{b}\T \vect{r} + c_{22} = 0 \quad (\vect{r} = (x, y) \text{ 在椭圆上}),
+\end{equation}
+其中 $A$ 是 $2\times2$，$\vect{b}$ 是 $2\times1$，$c_{22}$ 是标量。
+
+\textbf{配方}，也就是把坐标原点平移到椭圆中心：令 $\vect{r} = \boldsymbol{\mu} + \boldsymbol{\Delta}$，选
+$\boldsymbol{\mu}$ 让一次项消失，即 $A\boldsymbol{\mu} + \vect{b} = 0$：
+\begin{equation}
+  \boldsymbol{\mu} = -A^{-1}\vect{b}, \qquad
+  \boldsymbol{\Delta}\T A \boldsymbol{\Delta} = k, \quad k = \vect{b}\T A^{-1} \vect{b} - c_{22}
+  \quad\Longrightarrow\quad
+  \boldsymbol{\Delta}\T \frac{A}{k} \boldsymbol{\Delta} = 1, \quad \frac{A}{k} = \Sigma^{-1}.
+\end{equation}
+$\boldsymbol{\mu}$ 就是椭圆中心，等于 \code{means2d}。一维的类比：$x^2 - 6x + 5 = 0$ 配方得 $(x - 3)^2 = 4$，
+3 是中心，4 是右边的常数。
+
+\code{isect_tiles.cu} 的 \code{cb_derive_q_from_ray_transform} 正是这么做的：先由 $M$ 算出 $S$ 的 6 个元素，再用
+伴随矩阵得到 \code{c00}…\code{c22}，然后计算 $\boldsymbol{\mu}$、$k$ 和 $Q = A / k$（代码中的 \code{q00}、
+\code{q01}、\code{q11}）。数值上 $Q = \Sigma^{-1}$，$\boldsymbol{\mu} = $ \code{means2d}。
+
+% ======================================================================
+\section{Tile 求交、排序与 Compact Box}\label{sec:tiles}
+
+\subsection{粗选与排序（\texorpdfstring{\codeh{isect_tiles}}{isect\_tiles}）}
+
+对每个 \code{radii > 0} 的（相机, splat）：
+\begin{enumerate}
+\item 用 $[\text{\code{means2d}} \pm \text{\code{radius}}]$ 换算出 tile 范围 $[\text{\code{tile_min}}, \text{\code{tile_max}})$。
+\item 对范围内的每个 tile 生成一个 64 位的键：
+  \[
+    \text{\code{isect_id}} = (\text{\code{camera_id}} \ll (32 + \text{\code{tile_n_bits}}))
+    \;|\; (\text{\code{tile_id}} \ll 32) \;|\; \text{depth 的 float32 位模式}.
+  \]
+  深度为正数时，float32 的位模式按整数比较的顺序与按数值比较相同。
+\item 把所有键排序以后，同一相机、同一 tile 的条目排在一起，并按 \textbf{splat 中心深度}
+  \code{depths} $= z_c$ 从近到远排列。\code{flatten_ids} 记录排序后每个条目对应 \code{[C * N]}（或 \code{[nnz]}）
+  中的哪个下标；\code{isect_offset_encode} 给出每个 tile 在列表中的起点。
+\end{enumerate}
+注意：排序用的是每个 splat 唯一的中心深度，而不是每个像素各自的交点深度，所以同一个 tile 内所有像素的混合顺序相同。
+
+\subsection{Compact Box（\texorpdfstring{\codeh{compact_box=True}}{compact\_box=True}）}\label{sec:cb}
+
+在粗选的正方形范围内，再去掉椭圆碰不到的 tile。
+\begin{itemize}
+\item \textbf{阈值}：像素被保留需要 $\text{opacity} \cdot e^{-r^2/2} \ge 1/255$，即 $r^2 \le 2 \ln(255 \cdot \text{opacity})$。代码用
+  \[
+    \tau^2 = \text{\code{compact_box_mult}} \cdot 2 \ln(255 \cdot \text{opacity})
+  \]
+  （或者用全局的 \code{compact_box_tau2}）。$\tau^2 \le 0$ 表示 opacity $< 1/255$，这个 splat 在任何像素都不可见，整个跳过。
+\item \textbf{椭圆}：\code{cb_derive_q_from_ray_transform} 按第~\ref{sec:complete} 节求出中心 $\boldsymbol{\mu}$ 和
+  $Q = \Sigma^{-1}$，保留区域是 $(\vect{p} - \boldsymbol{\mu})\T Q (\vect{p} - \boldsymbol{\mu}) \le \tau^2$。如果推导中的
+  分母接近 0（$|S_{22}|$、$|\det A|$ 或 $|k|$ 不超过 $10^{-12}$），或者 $Q$ 不正定，就退回粗选的正方形范围。
+\item \textbf{实现}：\code{compact_box_impl="rect_min"} 对每个 tile 求二次型在矩形上的最小值；\code{"sweep"}（默认）
+  按行或按列扫描，直接求出每一条带覆盖的 tile 区间。细节见 \code{COMPACT_BOX_SWEEP_CN.md}、\code{COMPACT_BOX_MATH.md}。
+\item \textbf{两处近似}：和第~\ref{sec:radius} 节一样，把 $1\sigma$ 椭圆绕中心放大 $\tau$ 倍，只是 $\tau\sigma$
+  圆投影的近似；另外它没有考虑光栅化中的屏幕空间低通项（第~\ref{sec:alpha} 节）。
+\end{itemize}
+
+% ======================================================================
+\section{光栅化前向}\label{sec:raster}
+
+\code{rasterize_to_pixels_2dgs} 的 CUDA kernel 按 tile 组织：每个（相机, tile）一个 block，block 里每个线程负责一个
+像素。这个 tile 的 splat 列表按批读进共享内存（\code{flatten_ids} 下标、\code{means2d} 和 opacity、$M_u$、$M_v$、
+$M_w$），每个线程再从近到远处理这些 splat。
+
+\subsection{像素射线与 splat 平面的交点}\label{sec:intersect}
+
+像素中心 $(p_x, p_y)$ 是两条屏幕直线 $x = p_x$ 和 $y = p_y$ 的交点。和第~\ref{sec:dual} 节一样，把它们拉回 splat 平面：
+\begin{align}
+  x = p_x \;\;\text{即}\;\; \vect{l} = (-1, 0, p_x) \quad&\longrightarrow\quad \vect{h}_u = M\T \vect{l} = p_x M_w - M_u, \\
+  y = p_y \;\;\text{即}\;\; \vect{l} = (0, -1, p_y) \quad&\longrightarrow\quad \vect{h}_v = M\T \vect{l} = p_y M_w - M_v .
+\end{align}
+含义：$\vect{h}_u \cdot \vect{q} = p_x (M_w \vect{q}) - M_u \vect{q} = p_x z - x z$，它等于 0 当且仅当 $\vect{q}$
+投影后的 $x$ 坐标恰好是 $p_x$。$\vect{h}_v$ 同理。
+
+要找的点 $\vect{q}$ 同时满足 $\vect{h}_u \cdot \vect{q} = 0$ 和 $\vect{h}_v \cdot \vect{q} = 0$，也就是同时垂直于
+$\vect{h}_u$ 和 $\vect{h}_v$，所以它和两者的叉积平行：
+\begin{equation}
+  \boldsymbol{\zeta} = \vect{h}_u \times \vect{h}_v, \qquad
+  \vect{s} = \Big( \frac{\zeta_x}{\zeta_z},\ \frac{\zeta_y}{\zeta_z} \Big).
+\end{equation}
+$\boldsymbol{\zeta}$ 就是代码里的 \code{ray_cross}，$\vect{s}$ 是像素射线与 splat 平面的交点 $(u, v)$。
+$\zeta_z = 0$ 表示射线与 splat 平面平行，跳过这个 splat。
+
+这和 $\vect{q} \propto M^{-1} (p_x, p_y, 1)\T$ 是一回事：展开 $\vect{h}_u \times \vect{h}_v$ 时 $M_w \times M_w = 0$，
+结果是 $\adj(M)\,(p_x, p_y, 1)\T$，而 $\adj(M) = \det(M)\, M^{-1}$。所以叉积相当于不显式求逆、直接算 $M^{-1}\vect{p}$。
+
+\begin{keypoint}
+第~\ref{sec:dual} 节和这里用的是同一个操作：\textbf{屏幕直线 $\vect{l}$ 拉回 splat 平面就是 $M\T\vect{l}$}。
+包围盒用它判断切线，光栅化用它求交点。
+\end{keypoint}
+
+\subsection{权重与 alpha（\texorpdfstring{\codeh{surfel_alpha}}{surfel\_alpha}）}\label{sec:alpha}
+
+\begin{align}
+  G_{3d} &= s_x^2 + s_y^2 && \text{交点到 splat 中心的距离}^2\text{（$\sigma$ 单位）} \nonumber\\
+  G_{2d} &= \text{\code{FILTER_INV_SQUARE}} \cdot \big\| (p_x, p_y) - \text{\code{means2d}} \big\|^2 && \text{屏幕空间低通项，\code{FILTER_INV_SQUARE} = 2} \nonumber\\
+  \sigma &= \tfrac{1}{2} \min(G_{3d}, G_{2d}), \qquad w = e^{-\sigma} && \text{高斯权重} \nonumber\\
+  \alpha &= \min(0.999,\ \text{opacity} \cdot w) && \text{$\sigma < 0$ 或 $\alpha < 1/255$ 时跳过} \nonumber
+\end{align}
+代码里 $G_{3d}$、$G_{2d}$ 叫 \code{gauss_weight_3d}、\code{gauss_weight_2d}（在 \path{raster_alpha_2dgs.cuh} 中）。
+
+取 $\min$ 相当于权重取 $\max\big(e^{-\|\vect{s}\|^2/2},\ e^{-\|\Delta\vect{p}\|^2}\big)$：在 \code{means2d} 附近，即使
+splat 很小或几乎侧对相机，也至少有一个标准差约 0.7 像素的二维高斯，起抗锯齿作用。
+
+\subsection{混合（\texorpdfstring{\codeh{surfel_blend}}{surfel\_blend}）}
+
+按排好的顺序从近到远（$T_0 = 1$）：
+\begin{equation}
+  \text{vis}_i = T_i \alpha_i, \qquad T_{i+1} = T_i (1 - \alpha_i), \qquad
+  \text{color} \mathrel{+}= \text{vis}_i\, \vect{c}_i, \qquad \text{normal} \mathrel{+}= \text{vis}_i\, \vect{n}_i .
+\end{equation}
+如果 $T_{i+1} \le 10^{-4}$，就不混合这个 splat，像素结束。最后
+\code{render_alphas} $= 1 - T_{\text{final}}$，有 \code{backgrounds} 时
+\code{render_colors} $= \text{color} + T_{\text{final}} \cdot \text{background}$。
+\code{render_normals} 是 splat 法向的加权和，没有归一化，长度不超过 alpha。
+
+\subsection{深度、中位深度与 distortion}\label{sec:depth}
+
+深度模式（\code{"D"}、\code{"ED"}、\code{"RGB+D"}、\code{"RGB+ED"}）下，\code{rasterization_2dgs} 把 \code{depths}
+（每个 splat 的中心深度，记作 $z_i$）拼到 \code{colors} 的最后一个通道。于是：
+\begin{itemize}
+\item \code{"D"}：最后一个通道是 $\sum_i \text{vis}_i z_i$；\code{"ED"}：再除以 \code{render_alphas}（\code{clamp(min=1e-10)}）。
+\item \code{render_median}：混合某个 splat 时，如果它\textbf{之前}的透射率 $T_i > 0.5$，就把中位深度更新为 $z_i$。
+  最终结果是使累计不透明度越过 0.5 的那个 splat 的深度；如果始终没有越过，就是最后一个被混合的 splat 的深度。
+\item \code{render_distort}（Mip-NeRF 360 的 distortion，nerfacc 的写法）：
+  \begin{equation}
+    \text{distort} \mathrel{+}= 2 \Big( \text{vis}_i z_i (1 - T_i) - \text{vis}_i \sum_{j<i} \text{vis}_j z_j \Big).
+  \end{equation}
+  因为 $\sum_{j<i} \text{vis}_j = 1 - T_i$，并且 splat 按深度排好了序，累加的结果就是
+  $\sum_{i,j} \text{vis}_i \text{vis}_j |z_i - z_j|$。
+\end{itemize}
+
+\begin{caveat}
+\begin{itemize}
+\item 这里每个 splat 只有一个深度，即它的中心深度，不是像素射线与 splat 的交点深度。交点在相机系的深度是
+  $M_w (s_x, s_y, 1)\T$，当前代码没有用到。
+\item \code{render_median} 和 \code{render_distort} 总是读 \code{colors} 的\textbf{最后一个通道}，只有在深度模式下才有意义。
+\end{itemize}
+\end{caveat}
+
+\subsection{subtile 前向（\texorpdfstring{\codeh{rasterize_forward="subtile"}}{rasterize\_forward="subtile"}）}
+
+要求 \code{tile_size=16}。每个 splat 读进共享内存时，顺便算出它可能影响 tile 中的哪些 $8 \times 4$ 子块：把子块的
+四个角映射到 $(u, v)$，看映射后的四边形是否进入半径 $\sqrt{2\tau}$ 的圆（$\tau = \ln(255 \cdot \text{opacity})$），
+再检查低通项能否够到这个子块。每个 warp 只处理会影响自己子块的 splat。被跳过的 splat 在该子块的每个像素上
+alpha 都低于阈值，所以输出和 \code{"pixel"} kernel 完全相同。
+
+\subsection{tile 掩码（\texorpdfstring{\codeh{masks}}{masks}）}
+
+\code{rasterize_to_pixels_2dgs(masks=...)} 中值为 False 的 tile 不做混合，直接输出空像素的值：背景色（没有
+\code{backgrounds} 时为 0）、alpha 0、法向 0、distortion 0、中位深度 0。
+
+% ======================================================================
+\section{反向传播}\label{sec:backward}
+
+下面用 $\grad{X}$ 表示 $\partial L / \partial X$（代码里的前缀 \code{v_}）。
+
+\subsection{光栅化反向（\texorpdfstring{\codeh{rasterize_to_pixels_2dgs_bwd.cu}}{rasterize\_to\_pixels\_2dgs\_bwd.cu}）}\label{sec:raster-bwd}
+
+\paragraph{从后往前回放} 每个像素从 $T_{\text{final}} = 1 - \text{\code{render_alphas}}$ 出发，只处理排序列表中
+\code{last_ids} 及之前的条目，从远到近，用 $T_i = T_{i+1} / (1 - \alpha_i)$ 恢复每个 splat 之前的透射率。
+$\text{buffer} = \sum_{j>i} \text{vis}_j \vect{c}_j$ 记录已经处理过的、更远的 splat 的贡献。
+
+\paragraph{颜色和 alpha}
+\begin{align}
+  \grad{\vect{c}}_i &= \text{vis}_i\, \grad{\text{color}}, \nonumber\\
+  \grad{\alpha}_i &= \sum_k \Big( c_{ik} T_i - \frac{\text{buffer}_k}{1 - \alpha_i} \Big) \grad{\text{color}}_k
+    + (\text{法向的同类项}) \nonumber\\
+  &\quad + \frac{T_{\text{final}}}{1 - \alpha_i} \Big( \grad{\alpha}_{\text{out}} - \sum_k \text{background}_k\, \grad{\text{color}}_k \Big)
+    + (\text{distortion 项}). \nonumber
+\end{align}
+background 项只在有 \code{backgrounds} 时存在。$\alpha_i$ 没有被 0.999 截断时，$\grad{\text{opacity}} = w\, \grad{\alpha}$，
+$\grad{w} = \text{opacity} \cdot \grad{\alpha}$（$w$ 是第~\ref{sec:alpha} 节的高斯权重）。
+
+\paragraph{几何} 取决于前向的 $\min$ 选中了哪一项。
+\begin{itemize}
+\item $G_{3d} \le G_{2d}$（用了交点）：梯度经 $\vect{s} \to \boldsymbol{\zeta} \to \vect{h}_u, \vect{h}_v \to M_u, M_v, M_w$ 传给射线变换：
+  \begin{align}
+    \grad{\vect{s}} &= -w\, \vect{s}\, \grad{w}, \qquad
+    \grad{\boldsymbol{\zeta}} = \frac{1}{\zeta_z} \big( \grad{s}_x,\ \grad{s}_y,\ -(\grad{s}_x s_x + \grad{s}_y s_y) \big), \nonumber\\
+    \grad{\vect{h}}_u &= \vect{h}_v \times \grad{\boldsymbol{\zeta}}, \qquad
+    \grad{\vect{h}}_v = \grad{\boldsymbol{\zeta}} \times \vect{h}_u \qquad \text{（叉积的 VJP）}, \nonumber\\
+    \grad{M}_u &= -\grad{\vect{h}}_u, \qquad \grad{M}_v = -\grad{\vect{h}}_v, \qquad
+    \grad{M}_w = p_x\, \grad{\vect{h}}_u + p_y\, \grad{\vect{h}}_v . \nonumber
+  \end{align}
+\item $G_{3d} > G_{2d}$（用了低通项）：梯度只传给 \code{means2d}：
+  \[
+    \grad{\text{\code{means2d}}} = \grad{w} \cdot (-w) \cdot \text{\code{FILTER_INV_SQUARE}} \cdot \big( \text{\code{means2d}} - (p_x, p_y) \big).
+  \]
+  所以光栅化传给 \code{means2d} 的梯度\textbf{只来自低通项}；\code{absgrad=True} 时的 \code{means2d.absgrad} 也一样。
+\end{itemize}
+
+\paragraph{其他} 中位深度的梯度加到中位 splat 颜色的最后一个通道（深度）上；distortion 的梯度同时作用于 alpha 和
+深度通道；background 的梯度在 Python 里计算（$\sum \grad{\text{color}} \cdot (1 - \alpha)$）。每个 splat 的梯度先在
+warp 内求和，再用 \code{atomicAdd} 写回。浮点加法的顺序每次运行都可能不同，所以梯度在约 $10^{-6}$ 的相对量级上
+不能逐位复现。
+
+\subsection{致密化梯度 \texorpdfstring{\codeh{gradient_2dgs}}{gradient\_2dgs}}\label{sec:densify}
+
+\begin{equation}
+  \grad{\text{densify}} = \big( \grad{M}_{02},\ \grad{M}_{12} \big) \cdot M_{22}.
+\end{equation}
+$M$ 的第三列是 $K\vect{p}_c = (x'_c z,\ y'_c z,\ z)$，其中 $(x'_c, y'_c)$ 是 splat 中心点的投影，$z = M_{22}$。
+保持 $z$ 不变时 $\partial x'_c / \partial M_{02} = 1/z$，所以 $\partial L / \partial x'_c = \grad{M}_{02} \cdot z$。
+也就是说，这个梯度是 \textbf{splat 中心点投影位置} 在屏幕上的梯度，汇总了所有 tile 经射线变换传回的贡献。
+
+它借助 \code{rasterization_2dgs} 里一个形状和 \code{means2d} 相同的占位张量 \code{densify} 返回，存在
+\code{meta["gradient_2dgs"].grad} 中。\code{simple_trainer_2dgs.py} 用
+\code{DefaultStrategy(key_for_gradient="gradient_2dgs")} 拿它做致密化，因为 \code{means2d} 的梯度只来自低通项
+（第~\ref{sec:raster-bwd} 节），不适合作为致密化的依据。
+
+\subsection{投影反向（\texorpdfstring{\codeh{compute_ray_transforms_aabb_vjp}}{compute\_ray\_transforms\_aabb\_vjp}）}\label{sec:proj-bwd}
+
+输入是来自光栅化的 \code{v_ray_transforms}，以及 \code{v_means2d}、\code{v_depths}、\code{v_normals}。下面把累加中的
+$3 \times 3$ 梯度记作 $\grad{M}$。
+\begin{enumerate}
+\item \textbf{深度}：\code{depths} $= M_{22}$，所以 $\grad{M}_{22} \mathrel{+}= \grad{\text{depth}}$。
+\item \textbf{\code{means2d}}：对 $(S_{02}/S_{22},\ S_{12}/S_{22})$ 关于 $M_u, M_v, M_w$ 求导，加到 $\grad{M}$ 上。
+  $M_w$ 同时出现在 $S_{02}$（或 $S_{12}$）和 $S_{22}$ 中：
+  \begin{equation}
+    \frac{\partial (S_{02} / S_{22})}{\partial M_{wk}} = d_k \Big( \frac{M_{uk}}{S_{22}} - \frac{2 S_{02} M_{wk}}{S_{22}^2} \Big).
+  \end{equation}
+  提交 \code{3131b22} 修正了这里：之前在 $S_{02}$ 处只保留了 $M_{uk} M_{wk}$ 一项，对倾斜的 splat 误差约 10\%。
+\item \textbf{链式法则回到 splat 参数}：由 $M = KU$ 得 $\grad{U} = K\T \grad{M}$；由
+  $U = [R s_u \vect{t}_u \mid R s_v \vect{t}_v \mid R\vect{p}_k + \vect{t}]$ 得 $\grad{RS} = R\T \grad{U}$，它的三列
+  $\vect{g}_0, \vect{g}_1, \vect{g}_2$ 分别是 $s_u\vect{t}_u$、$s_v\vect{t}_v$、$\vect{p}_k$ 的梯度（世界系）：
+  \begin{equation}
+    \grad{\vect{p}}_k \mathrel{+}= \vect{g}_2, \qquad
+    \grad{s}_u = \vect{g}_0 \cdot \vect{t}_u, \qquad
+    \grad{s}_v = \vect{g}_1 \cdot \vect{t}_v, \qquad
+    \grad{R}_{\text{splat}} = \big[\, s_u \vect{g}_0 \;\big|\; s_v \vect{g}_1 \;\big|\; \pm R\T \grad{\vect{n}} \,\big],
+  \end{equation}
+  再经 \code{quat_to_rotmat_vjp} 得到四元数的梯度。法向的符号沿用前向的翻转。\code{scales[2]} 不参与计算，梯度为 0。
+\end{enumerate}
+
+\subsection{相机梯度（\texorpdfstring{\codeh{viewmats}、\codeh{Ks}}{viewmats, Ks}）}\label{sec:cam-bwd}
+
+把射线变换写成 $M = K\, [R \mid \vect{t}]\, A$，其中
+\begin{equation}
+  A = \begin{bmatrix} s_u \vect{t}_u & s_v \vect{t}_v & \vect{p}_k \\ 0 & 0 & 1 \end{bmatrix} \quad (4 \times 3).
+\end{equation}
+\begin{itemize}
+\item \textbf{viewmats}（\code{_v_viewmats_2dgs_unpacked}）：$\grad{[R \mid \vect{t}]} = K\T \grad{M} A\T$，再加上 CUDA
+  里直接算出的法向项（法向 $R\vect{t}_w$ 对 $R$ 的梯度）。
+\item \textbf{Ks}（\code{_grad_K_2dgs_*}）：由 $U = K^{-1} M$，$M$ 的第 0 行是 $f_x U_0 + c_x U_2$，第 1 行是
+  $f_y U_1 + c_y U_2$（$U_i$、$\grad{M}_i$ 表示第 $i$ 行），所以
+  \begin{equation}
+    \grad{f}_x = U_0 \cdot \grad{M}_0, \quad \grad{c}_x = U_2 \cdot \grad{M}_0, \quad
+    \grad{f}_y = U_1 \cdot \grad{M}_1, \quad \grad{c}_y = U_2 \cdot \grad{M}_1,
+  \end{equation}
+  只对 \code{radii > 0} 的条目求和。具体实现由环境变量 \code{GSPLAT_GRAD_K_2DGS_IMPL} 选择：\code{reference}、
+  \code{direct} 或 \code{visible_single_camera}（默认），测试保证它们和 \code{reference} 一致。
+\item 非 packed 模式下，这里的 $\grad{M}$ 包含了第~\ref{sec:proj-bwd} 节中 \code{means2d} 和深度的贡献。
+  \textbf{packed 模式}只用光栅化直接传来的 \code{v_ray_transforms}，也没有法向项，所以相机梯度不完整
+  （docstring 里有警告）。
+\item 两种模式都会把相机梯度中的 NaN 和 Inf 置为 0。
+\end{itemize}
+
+% ======================================================================
+\section{Python 接口速查}\label{sec:api}
+
+\subsection{\texorpdfstring{\codeh{rasterization_2dgs}}{rasterization\_2dgs} 的主要参数}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.38\linewidth}X@{}}
+\toprule
+参数 & 说明 \\
+\midrule
+\code{means [N, 3]}、\code{quats [N, 4]}、\code{scales [N, 3]}、\code{opacities [N]} & splat 参数；四元数是 wxyz，不必归一化；\code{scales[:, 2]} 不使用 \\
+\code{colors} & \code{[N, D]}、\code{[C, N, D]}，或配合 \code{sh_degree} 使用的 \code{[N, K, 3]} 球谐系数 \\
+\code{viewmats [C, 4, 4]}、\code{Ks [C, 3, 3]} & world-to-camera 矩阵；内参只用 $f_x, f_y, c_x, c_y$ \\
+\code{near_plane}、\code{far_plane}、\code{radius_clip} & 按中心深度和像素半径剔除 \\
+\code{eps2d} & 兼容参数，2DGS 不使用 \\
+\code{packed}、\code{sparse_grad} & packed 模式只保存可见的（相机, splat）对 \\
+\code{tile_size} & 默认 16；\code{rasterize_forward="subtile"} 要求 16 \\
+\code{compact_box}、\code{compact_box_mult}、\code{compact_box_tau2}、\code{compact_box_impl} & 见第~\ref{sec:cb} 节 \\
+\code{backgrounds [C, D]} & 背景色 \\
+\code{render_mode} & \code{"RGB"}、\code{"D"}、\code{"ED"}、\code{"RGB+D"}、\code{"RGB+ED"} \\
+\code{distloss} & 只检查 \code{render_mode} 是深度模式；\code{render_distort} 总会被计算 \\
+\code{depth_mode} & 计算 \code{surf_normals} 用哪个深度：\code{"expected"}（渲染出的深度通道）或 \code{"median"}（\code{render_median}） \\
+\code{normals_coordinate} & \code{render_normals} 和 \code{surf_normals} 的坐标系：\code{"world"}（默认）或 \code{"camera"} \\
+\code{absgrad} & 给 \code{meta["means2d"]} 加上 \code{.absgrad} \\
+\code{rasterize_forward} & \code{"pixel"}（默认）或 \code{"subtile"}，输出相同 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{返回值}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l>{\raggedright\arraybackslash}p{0.22\linewidth}X@{}}
+\toprule
+返回值 & 形状 & 说明 \\
+\midrule
+\code{render_colors} & \code{[C, H, W, X]} & \code{"RGB"}：X = D；\code{"D"}、\code{"ED"}：X = 1；\code{"RGB+D"}、\code{"RGB+ED"}：X = D + 1，最后一个通道是深度 \\
+\code{render_alphas} & \code{[C, H, W, 1]} & \\
+\code{render_normals} & \code{[C, H, W, 3]} & splat 法向的加权和，未归一化 \\
+\code{surf_normals} & \code{[C, H, W, 3]}；C = 1 时为 \code{[H, W, 3]} & 只在 \code{"RGB+D"}、\code{"RGB+ED"} 下计算，否则为 None。由 \code{depth_to_normal} 得到：把深度图反投影成 3D 点，用相邻像素的中心差分做叉积；最外一圈像素为 0 \\
+\code{render_distort} & \code{[C, H, W, 1]} & 见第~\ref{sec:depth} 节 \\
+\code{render_median} & \code{[C, H, W, 1]} & 见第~\ref{sec:depth} 节 \\
+\code{meta} & dict & \code{radii}、\code{means2d}、\code{depths}、\code{ray_transforms}、\code{normals}、\code{isect_ids}、\code{flatten_ids}、\code{isect_offsets}、\code{tiles_per_gauss}、\code{gradient_2dgs} 等 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection{训练中的用法（\texorpdfstring{\codeh{examples/simple_trainer_2dgs.py}}{simple\_trainer\_2dgs.py}）}
+
+\begin{itemize}
+\item \textbf{法向一致性损失}（从 \code{normal_start_iter} 开始启用）：\newline
+  \code{1 - sum(render_normals * surf_normals * alpha.detach())}
+\item \textbf{distortion 损失}：\code{render_distort.mean()}，从 \code{dist_start_iter} 开始启用。
+\item \textbf{致密化}：\code{DefaultStrategy} 使用 \code{meta["gradient_2dgs"]}（第~\ref{sec:densify} 节）。
+\end{itemize}
+
+\subsection{其他函数}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.38\linewidth}X@{}}
+\toprule
+函数 & 作用 \\
+\midrule
+\code{fully_fused_projection_2dgs} & 投影（第~\ref{sec:ray}、\ref{sec:ellipse} 节） \\
+\code{rasterize_to_pixels_2dgs} & 光栅化（第~\ref{sec:raster} 节），可以传 \code{masks} \\
+\code{rasterize_to_indices_in_range_2dgs} & 按批光栅化，但只返回参与混合的（splat, 像素, 相机）下标；可以配合纯 PyTorch 的 \code{accumulate_2dgs}（依赖 nerfacc）重现混合 \\
+\code{projected_surfel_radii} & 用局部线性近似估计长轴半径（第~\ref{sec:axes} 节） \\
+\code{rasterization_2dgs_inria_wrapper} & 调用外部的 \code{diff_surfel_rasterization}（原论文的实现），用于对比 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+% ======================================================================
+\section{已知限制与注意事项}\label{sec:limits}
+
+以下描述的是提交 \code{71c5908} 时的代码。
+\begin{enumerate}
+\item \textbf{深度用的是 splat 中心深度}：排序、\code{"D"}/\code{"ED"}、中位深度和 distortion 都用每个 splat 的 $z_c$，
+  不是像素的交点深度（第~\ref{sec:depth} 节）。
+\item \textbf{\code{means2d} 是椭圆中心}，不是 splat 中心点的投影（第~\ref{sec:tilted} 节）。低通项以它为中心，而致密化
+  梯度对应的是中心点的投影（第~\ref{sec:densify} 节）。
+\item \textbf{$S_{22} > 0$ 的 splat 没有被剔除}（第~\ref{sec:s22} 节）。
+\item \textbf{tile 覆盖范围是近似的}（第~\ref{sec:radius} 节）：$3\sigma$ 范围由 $1\sigma$ 椭圆放大得到，并且在 $3\sigma$ 处截断。
+\item \textbf{\code{"RGB+D"}、\code{"RGB+ED"} 目前必须传 \code{backgrounds}}：\path{rendering.py} 里直接执行
+  \code{torch.cat((backgrounds, ...))}，\code{backgrounds=None} 时会报 \code{TypeError}。
+\item \textbf{中位深度和 distortion 读的是最后一个颜色通道}：只在深度模式下有意义。另外，如果 $D + 1$ 不是支持的通道数
+  （1、2、3、4、8、16、…、512），\code{rasterize_to_pixels_2dgs} 会在深度通道\textbf{之后}补上未初始化的通道
+  （\code{torch.empty}），这时“最后一个通道”就不再是深度。
+\item \textbf{非 packed 模式下，被剔除条目的 \code{means2d}、\code{ray_transforms}、\code{normals} 是未初始化的}（第~\ref{sec:cull} 节）。
+\item \textbf{packed 模式下相机梯度不完整}（第~\ref{sec:cam-bwd} 节）。
+\item \textbf{\code{absgrad} 只作用于 \code{means2d}}，而 \code{means2d} 的梯度只来自低通项；\code{gradient_2dgs} 没有 \code{.absgrad}。
+\item \textbf{$K$ 的 skew 被忽略}（第~\ref{sec:ray} 节）。
+\item \textbf{梯度不能逐位复现}（\code{atomicAdd}，第~\ref{sec:raster-bwd} 节）。
+\end{enumerate}
+截至 \code{71c5908}，有两个尚未合并的 PR 与上面的条目相关：\#37（交点深度，对应第 1 条）和 \#38（tile 覆盖范围，对应第 4 条）。
+
+% ======================================================================
+\appendix
+
+\section{GLM 列主序小抄}\label{app:glm}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.38\linewidth}X@{}}
+\toprule
+写法 & GLM 中的含义 \\
+\midrule
+\code{mat3(a, b, c,  d, e, f,  g, h, i)} & 按\textbf{列}填：第 0 列是 \code{(a, b, c)} \\
+\code{m[i]}、\code{m[i][j]} & \code{m[i]} 是\textbf{第 $i$ 列}；\code{m[i][j]} 是第 $i$ 列第 $j$ 行 \\
+\code{A * B}、\code{A * v} & 标准的矩阵乘法、矩阵乘向量 \\
+\code{vec3 * vec3} & \textbf{逐元素相乘}（点积要用 \code{glm::dot}） \\
+\code{v * M} & 等于 \code{glm::transpose(M) * v}，即把 \code{v} 当成行向量 \\
+\code{glm::row(m, i)}、\code{glm::column(m, i)} & 取第 $i$ 行、第 $i$ 列（\code{<glm/gtc/matrix_access.hpp>}） \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{keypoint}
+乘法和纸上完全一样，只有“构造”和“取下标”是按列的。把一个 row-major 的数组（PyTorch 张量、\code{Ks}、
+\code{viewmats}）原样塞进 \code{mat3} 的构造函数，得到的是它的转置。
+\end{keypoint}
+
+2DGS 代码的做法：
+\begin{itemize}
+\item 读入时立刻变成数学上的矩阵：$K$ = \code{glm::transpose(mat3(...))}，括号里按行写出 $K$；$R$ 则在构造时显式按列
+  列出 \code{viewmats} 的元素。反向里从 row-major 缓冲区读入的 \code{_v_ray_transforms} 也会先 \code{glm::transpose}。
+\item 取行用 \code{glm::row}，不靠 \code{m[i]} 去推。
+\item 写回 row-major 输出时逐行写：\code{ray_transforms[idx * 9 + 0..2]} 是 $M_u$，依此类推。
+\end{itemize}
+拿不准时的自检：\code{A * vec3(1, 0, 0)} 一定等于 \code{A} 的第 0 列。
+
+\section{与 2DGS 论文记号对照}\label{app:paper}
+
+正文没有使用论文中的 $W$、$H$。读论文时可以这样对应：
+\begin{itemize}
+\item 论文的 $H$（$4 \times 4$）把 $(u, v, 1, 1)$ 变到世界系齐次坐标，
+  $H = \begin{bmatrix} s_u \vect{t}_u & s_v \vect{t}_v & \vect{0} & \vect{p}_k \\ 0 & 0 & 0 & 1 \end{bmatrix}$；
+  $W$（$4 \times 4$）是世界系到屏幕的变换。
+\item $(u, v, 1, 1)$ 的第三个分量只和 $H$ 的零列相乘，可以去掉；屏幕齐次坐标里重复的那个 $z$ 也可以去掉。这样 $WH$
+  就化简成本文的 $3 \times 3$ 射线变换 $M = K [R \mid \vect{t}] A$，其中 $A$ 就是 $H$ 去掉零列后剩下的 $4 \times 3$ 矩阵。
+\item 论文用两个平面 $\vect{h}_x = (-1, 0, 0, x)$、$\vect{h}_y = (0, -1, 0, y)$ 表示像素，并把它们变换到 splat 的局部坐标。
+  对应第~\ref{sec:intersect} 节的 $\vect{h}_u = M\T(-1, 0, p_x)\T$ 和 $\vect{h}_v = M\T(0, -1, p_y)\T$。注意：点按
+  $\vect{p} = M\vect{q}$ 变换时，平面（直线）按 $M\T$ 变换，用的是转置，而不是逆矩阵。
+\item 论文里用 $\vect{h}_u$、$\vect{h}_v$ 的分量写出的 $u(x)$、$v(x)$ 公式，就是叉积 $\boldsymbol{\zeta} = \vect{h}_u \times \vect{h}_v$
+  的 $\zeta_x / \zeta_z$ 和 $\zeta_y / \zeta_z$。
+\end{itemize}
+
+\section{自己动手验证}\label{app:verify}
+
+下面用第~\ref{sec:tilted} 节的倾斜例子验证第~\ref{sec:ellipse} 节的公式：沿 $1\sigma$ 圆采样，投影到屏幕，再和 $S$
+算出的中心、半宽、半轴对比。只需要 PyTorch，在 CPU 上运行即可。
+\begin{lstlisting}[language=Python]
+import math
+import torch
+
+# The tilted example: K = I, rows of M are M_u, M_v, M_w
+M = torch.tensor([[0.5, 0.0, 0.0],
+                  [0.0, 1.0, 0.0],
+                  [math.sin(math.pi / 3), 0.0, 2.0]], dtype=torch.float64)
+d = torch.tensor([1.0, 1.0, -1.0], dtype=torch.float64)
+S = M @ torch.diag(d) @ M.T                          # dual conic S = M C M^T
+
+c = S[:2, 2] / S[2, 2]                               # ellipse center (S_02, S_12) / S_22
+Sigma = torch.outer(c, c) - S[:2, :2] / S[2, 2]      # its diagonal is half_extend
+
+# sample the 1-sigma circle (cos t, sin t) and project it
+th = torch.linspace(0, 2 * math.pi, 100001, dtype=torch.float64)
+p = M @ torch.stack([th.cos(), th.sin(), torch.ones_like(th)])
+xy = (p[:2] / p[2]).T
+lo, hi = xy.min(0).values, xy.max(0).values
+r = (xy - c).norm(dim=1)
+
+print("center      ", c.tolist(), ((lo + hi) / 2).tolist())
+print("half width^2", torch.diagonal(Sigma).tolist(), (((hi - lo) / 2) ** 2).tolist())
+print("semi-axes   ", torch.linalg.eigvalsh(Sigma).sqrt().tolist(), [r.min().item(), r.max().item()])
+print("projected splat center", (M[:2, 2] / M[2, 2]).tolist())
+\end{lstlisting}
+每行前后两组数应当一致（采样误差约 $10^{-9}$）；最后一行是中心点的投影 $(0, 0)$，和椭圆中心 $(-0.133, 0)$ 不同。
+
+\end{document}
