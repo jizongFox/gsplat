@@ -460,6 +460,46 @@ def test_projection_2dgs_degenerate_surfel_has_zero_radius():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_projection_2dgs_means2d_grad_tilted_surfels():
+    from gsplat.cuda._torch_impl_2dgs import _fully_fused_projection_2dgs
+    from gsplat.cuda._wrapper import fully_fused_projection_2dgs
+
+    # Tilted surfels give the third ray transform row M_w non-zero x / y, where
+    # d(S_02 / S_22) / dM_w needs the full S_02 (S_12 for y). Surfels facing the
+    # camera hide a missing cross term, so test_data alone cannot catch it.
+    torch.manual_seed(0)
+    N, W, H = 256, 320, 240
+    means = torch.randn(N, 3, device=device) * torch.tensor([0.8, 0.6, 0.3], device=device)
+    means[:, 2] += 4.0
+    quats = torch.randn(N, 4, device=device)
+    scales = torch.rand(N, 3, device=device) * 0.2 + 0.05
+    viewmats = torch.eye(4, device=device)[None]
+    Ks = torch.tensor(
+        [[300.0, 0.0, W / 2], [0.0, 300.0, H / 2], [0.0, 0.0, 1.0]], device=device
+    )[None]
+
+    inputs = [x.clone().requires_grad_(True) for x in (means, quats, scales)]
+    radii, means2d, *_ = fully_fused_projection_2dgs(*inputs, viewmats, Ks, W, H)
+    _inputs = [x.double().requires_grad_(True) for x in (means, quats, scales)]
+    _radii, _means2d, *_ = _fully_fused_projection_2dgs(
+        *_inputs, viewmats.double(), Ks.double(), W, H
+    )
+
+    valid = (radii > 0) & (_radii > 0)
+    assert int(valid.sum()) > N // 2
+    v_means2d = torch.randn_like(means2d) * valid[..., None]
+    grads = torch.autograd.grad((means2d * v_means2d).sum(), inputs)
+    _grads = torch.autograd.grad((_means2d * v_means2d.double()).sum(), _inputs)
+
+    for name, g, _g in zip(("means", "quats", "scales"), grads, _grads):
+        if name == "scales":
+            g, _g = g[..., :2], _g[..., :2]
+        torch.testing.assert_close(
+            g, _g.float(), rtol=1e-3, atol=1e-4 * float(_g.abs().max()), msg=name
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
 @pytest.mark.parametrize(
     "sparse_grad",
     [
@@ -1124,6 +1164,44 @@ def test_rasterization_2dgs_packed_matches_unpacked(test_data, sparse_grad: bool
     assert packed_meta["gaussian_ids"] is not None
     assert unpacked_meta["camera_ids"] is None
     assert unpacked_meta["gaussian_ids"] is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_rasterization_2dgs_distloss_grad_matches_per_camera():
+    from gsplat.rendering import rasterization_2dgs
+
+    # The distortion backward reads each pixel's accumulated depth from
+    # render_colors; a batch of cameras must give the same gradients as
+    # rendering each camera on its own.
+    torch.manual_seed(0)
+    N, W, H = 512, 64, 48
+    means = torch.randn(N, 3, device=device) * torch.tensor([1.0, 0.8, 0.5], device=device)
+    means[:, 2] += 4.0
+    quats = torch.randn(N, 4, device=device)
+    scales = torch.rand(N, 3, device=device) * 0.2 + 0.05
+    opacities = torch.rand(N, device=device) * 0.8 + 0.1
+    colors = torch.rand(N, 3, device=device)
+    viewmats = torch.eye(4, device=device).repeat(2, 1, 1)
+    viewmats[1, :3, 3] = torch.tensor([0.2, -0.1, 0.7], device=device)
+    Ks = torch.tensor(
+        [[60.0, 0.0, W / 2], [0.0, 60.0, H / 2], [0.0, 0.0, 1.0]], device=device
+    ).repeat(2, 1, 1)
+    v_distort = torch.randn(2, H, W, 1, device=device)
+
+    def grads(cams):
+        params = [x.clone().requires_grad_(True) for x in (means, quats, scales, opacities)]
+        *_, render_distort, _, _ = rasterization_2dgs(
+            *params, colors, viewmats[cams], Ks[cams], W, H,
+            render_mode="ED", distloss=True,
+        )
+        return torch.autograd.grad((render_distort * v_distort[cams]).sum(), params)
+
+    batched = grads([0, 1])
+    per_camera = [a + b for a, b in zip(grads([0]), grads([1]))]
+    for name, g, _g in zip(("means", "quats", "scales", "opacities"), batched, per_camera):
+        torch.testing.assert_close(
+            g, _g, rtol=1e-4, atol=1e-5 * float(_g.abs().max()), msg=name
+        )
 
 
 if __name__ == "__main__":

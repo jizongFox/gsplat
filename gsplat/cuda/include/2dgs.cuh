@@ -38,12 +38,19 @@ inline __device__ void compute_ray_transforms_aabb_vjp(
         const T dpy_dT10 = f * ray_transforms[6];
         const T dpy_dT11 = f * ray_transforms[7];
         const T dpy_dT12 = -f * ray_transforms[8];
-        const T dpx_dT30 = ray_transforms[0] * (f - 2 * f * f * ray_transforms[6] * ray_transforms[6]);
-        const T dpx_dT31 = ray_transforms[1] * (f - 2 * f * f * ray_transforms[7] * ray_transforms[7]);
-        const T dpx_dT32 = -ray_transforms[2] * (f + 2 * f * f * ray_transforms[8] * ray_transforms[8]);
-        const T dpy_dT30 = ray_transforms[3] * (f - 2 * f * f * ray_transforms[6] * ray_transforms[6]);
-        const T dpy_dT31 = ray_transforms[4] * (f - 2 * f * f * ray_transforms[7] * ray_transforms[7]);
-        const T dpy_dT32 = -ray_transforms[5] * (f + 2 * f * f * ray_transforms[8] * ray_transforms[8]);
+        // Row M_w enters both S_02 (S_12) and S_22. With d = (1, 1, -1):
+        //   d(S_02 / S_22) / dM_w[k] = d_k (M_u[k] / S_22 - 2 S_02 M_w[k] / S_22^2),
+        // which needs the full S_02 (same for y with M_v, S_12).
+        const T dpx_dS22 = -f * f * (ray_transforms[0] * ray_transforms[6] + ray_transforms[1] * ray_transforms[7] -
+                                     ray_transforms[2] * ray_transforms[8]);  // -S_02 / S_22^2
+        const T dpy_dS22 = -f * f * (ray_transforms[3] * ray_transforms[6] + ray_transforms[4] * ray_transforms[7] -
+                                     ray_transforms[5] * ray_transforms[8]);  // -S_12 / S_22^2
+        const T dpx_dT30 = ray_transforms[0] * f + 2 * dpx_dS22 * ray_transforms[6];
+        const T dpx_dT31 = ray_transforms[1] * f + 2 * dpx_dS22 * ray_transforms[7];
+        const T dpx_dT32 = -ray_transforms[2] * f - 2 * dpx_dS22 * ray_transforms[8];
+        const T dpy_dT30 = ray_transforms[3] * f + 2 * dpy_dS22 * ray_transforms[6];
+        const T dpy_dT31 = ray_transforms[4] * f + 2 * dpy_dS22 * ray_transforms[7];
+        const T dpy_dT32 = -ray_transforms[5] * f - 2 * dpy_dS22 * ray_transforms[8];
 
         _v_ray_transforms[0][0] += v_means2d[0] * dpx_dT00;
         _v_ray_transforms[0][1] += v_means2d[0] * dpx_dT01;
