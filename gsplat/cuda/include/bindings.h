@@ -352,7 +352,7 @@ fully_fused_projection_fwd_2dgs_tensor(
     const float radius_clip
 );
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 fully_fused_projection_bwd_2dgs_tensor(
     // fwd inputs
     const torch::Tensor &means,    // [N, 3]
@@ -367,7 +367,8 @@ fully_fused_projection_bwd_2dgs_tensor(
     // grad outputs
     const torch::Tensor &v_normals,        // [C, N, 3]
     const torch::Tensor &v_ray_transforms, // [C, N, 3, 3], total dL/dM
-    const bool viewmats_requires_grad
+    const bool viewmats_requires_grad,
+    const bool Ks_requires_grad
 );
 
 // dL/dM of the splat-centre outputs (means2d, depths) of the 2DGS projection.

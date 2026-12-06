@@ -33,82 +33,6 @@ def _make_grad_K_2dgs_inputs(
     return Ks, ray_transforms, v_ray_transforms, radii
 
 
-def test_grad_K_2dgs_direct_matches_reference():
-    from gsplat.cuda._wrapper import _grad_K_2dgs_direct, _grad_K_2dgs_reference
-
-    Ks, ray_transforms, v_ray_transforms, radii = _make_grad_K_2dgs_inputs(
-        c=1, n=32
-    )
-
-    grad_K = _grad_K_2dgs_direct(
-        Ks=Ks,
-        ray_transforms=ray_transforms,
-        v_ray_transforms=v_ray_transforms,
-        radii=radii,
-    )
-    expected = _grad_K_2dgs_reference(
-        Ks=Ks,
-        ray_transforms=ray_transforms,
-        v_ray_transforms=v_ray_transforms,
-        radii=radii,
-    )
-
-    torch.testing.assert_close(grad_K, expected)
-
-
-def test_grad_K_2dgs_visible_single_camera_matches_reference():
-    from gsplat.cuda._wrapper import (
-        _grad_K_2dgs_reference,
-        _grad_K_2dgs_visible_single_camera,
-    )
-
-    Ks, ray_transforms, v_ray_transforms, radii = _make_grad_K_2dgs_inputs(
-        c=1, n=48, visible_fraction=0.25
-    )
-
-    grad_K = _grad_K_2dgs_visible_single_camera(
-        Ks=Ks,
-        ray_transforms=ray_transforms,
-        v_ray_transforms=v_ray_transforms,
-        radii=radii,
-    )
-    expected = _grad_K_2dgs_reference(
-        Ks=Ks,
-        ray_transforms=ray_transforms,
-        v_ray_transforms=v_ray_transforms,
-        radii=radii,
-    )
-
-    torch.testing.assert_close(grad_K, expected)
-
-
-def test_grad_K_2dgs_dispatcher_uses_requested_implementation(monkeypatch):
-    from gsplat.cuda._wrapper import (
-        _grad_K_2dgs_from_env,
-        _grad_K_2dgs_visible_single_camera,
-    )
-
-    Ks, ray_transforms, v_ray_transforms, radii = _make_grad_K_2dgs_inputs(
-        c=1, n=24, visible_fraction=0.5
-    )
-    monkeypatch.setenv("GSPLAT_GRAD_K_2DGS_IMPL", "visible_single_camera")
-
-    grad_K = _grad_K_2dgs_from_env(
-        Ks=Ks,
-        ray_transforms=ray_transforms,
-        v_ray_transforms=v_ray_transforms,
-        radii=radii,
-    )
-    expected = _grad_K_2dgs_visible_single_camera(
-        Ks=Ks,
-        ray_transforms=ray_transforms,
-        v_ray_transforms=v_ray_transforms,
-        radii=radii,
-    )
-
-    torch.testing.assert_close(grad_K, expected)
-
-
 def test_grad_K_2dgs_packed_direct_inverts_each_camera_once(monkeypatch):
     from gsplat.cuda._wrapper import _grad_K_2dgs_packed_direct
 
@@ -1131,6 +1055,109 @@ def test_isect_compact_box_2dgs_opacity_sensitive(test_data):
     assert low_tiles.sum() <= high_tiles.sum()
     assert low_isect_ids.numel() <= high_isect_ids.numel()
     assert low_flatten_ids.numel() <= high_flatten_ids.numel()
+
+
+def _near_camera_surfels(n: int, seed: int):
+    """Surfels close to the camera: many project to huge, unbounded or off-screen
+    footprints whose coarse radius box covers the whole image."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    z = 0.011 + 0.5 * torch.rand(n, generator=g) ** 2
+    xy = (torch.rand(n, 2, generator=g) * 2 - 1) * z[:, None] * 1.5
+    means = torch.cat([xy, z[:, None]], dim=-1)
+    quats = torch.nn.functional.normalize(torch.randn(n, 4, generator=g), dim=-1)
+    scales = torch.exp(torch.randn(n, 3, generator=g) - 3.5)
+    opacities = torch.rand(n, generator=g)
+    return means.to(device), quats.to(device), scales.to(device), opacities.to(device)
+
+
+def _surfel_alpha_oracle(ray_transforms, means2d, opacities, width, height):
+    """alpha >= 1/255 of every (surfel, pixel), the per-pixel rule of the
+    rasterizer evaluated for all pixels in float64. [N, height, width]"""
+    M = ray_transforms.double()
+    ys, xs = torch.meshgrid(
+        torch.arange(height, device=device, dtype=torch.float64) + 0.5,
+        torch.arange(width, device=device, dtype=torch.float64) + 0.5,
+        indexing="ij",
+    )
+    p = torch.stack([xs, ys], dim=-1)[None]  # [1, H, W, 2]
+    M_u, M_v, M_w = (M[:, None, None, i] for i in range(3))
+    h_u = p[..., :1] * M_w - M_u
+    h_v = p[..., 1:] * M_w - M_v
+    rc = torch.cross(h_u, h_v, dim=-1)
+    s2 = (rc[..., 0] ** 2 + rc[..., 1] ** 2) / rc[..., 2] ** 2
+    d2 = ((p - means2d.double()[:, None, None]) ** 2).sum(-1)
+    weight = torch.minimum(s2, 2.0 * d2)
+    alpha = opacities.double()[:, None, None] * torch.exp(-0.5 * weight)
+    # a little below 1/255: pixels on the threshold may go either way in float32
+    return alpha >= (1.0 / 255.0) * (1 - 1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_isect_compact_box_2dgs_keeps_reached_tiles_without_ellipse(seed: int):
+    """Surfels whose 1-sigma circle crosses the camera plane project to a
+    hyperbola, so Compact Box has no ellipse for them. Their tiles must still
+    cover every pixel they reach inside the coarse radius box, and no more of
+    the coarse box than that footprint needs."""
+    from gsplat.cuda._wrapper import fully_fused_projection_2dgs, isect_tiles
+
+    width, height, tile_size = 160, 96, 16
+    tile_width, tile_height = width // tile_size, height // tile_size
+    n = 400
+    means, quats, scales, opacities = _near_camera_surfels(n, seed)
+    viewmats = torch.eye(4, device=device)[None]
+    Ks = torch.tensor(
+        [[150.0, 0.0, 80.0], [0.0, 150.0, 48.0], [0.0, 0.0, 1.0]], device=device
+    )[None]
+    radii, means2d, depths, ray_transforms, _ = fully_fused_projection_2dgs(
+        means, quats, scales, viewmats, Ks, width, height
+    )
+    tiles_per_gauss, isect_ids, flatten_ids = isect_tiles(
+        means2d,
+        radii,
+        depths,
+        tile_size,
+        tile_width,
+        tile_height,
+        n_cameras=1,
+        opacities=opacities[None],
+        ray_transforms=ray_transforms,
+        compact_box=True,
+    )
+    emitted = torch.zeros(
+        n, tile_height * tile_width, dtype=torch.bool, device=device
+    )
+    emitted[flatten_ids.long(), (isect_ids >> 32).long()] = True
+
+    reached = _surfel_alpha_oracle(
+        ray_transforms[0], means2d[0], opacities, width, height
+    )
+    reached_tiles = (
+        reached.reshape(n, tile_height, tile_size, tile_width, tile_size)
+        .any(dim=(2, 4))
+        .reshape(n, -1)
+    )
+    r = radii[0].double()[:, None]
+    m = means2d[0].double()
+    tx = torch.arange(tile_width, device=device)
+    ty = torch.arange(tile_height, device=device)
+    in_x = (tx[None] >= torch.floor((m[:, :1] - r) / tile_size)) & (
+        tx[None] < torch.ceil((m[:, :1] + r) / tile_size)
+    )
+    in_y = (ty[None] >= torch.floor((m[:, 1:] - r) / tile_size)) & (
+        ty[None] < torch.ceil((m[:, 1:] + r) / tile_size)
+    )
+    in_box = (in_y[:, :, None] & in_x[:, None, :]).reshape(n, -1)
+    # S_22 = |M_w.xy|^2 - M_w.z^2 > 0: the projected 1-sigma circle is a hyperbola.
+    M_w = ray_transforms[0, :, 2]
+    hyperbola = (radii[0] > 0) & ((M_w[:, :2] ** 2).sum(-1) > M_w[:, 2] ** 2)
+    assert hyperbola.sum() > 20
+
+    needed = reached_tiles & in_box & hyperbola[:, None]
+    assert needed.any()
+    assert not (needed & ~emitted).any()
+    kept = (emitted & hyperbola[:, None]).sum()
+    assert kept < (in_box & hyperbola[:, None]).sum()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")

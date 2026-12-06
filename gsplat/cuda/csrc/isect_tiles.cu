@@ -1,3 +1,4 @@
+#include "2dgs.cuh"
 #include "bindings.h"
 #include "types.cuh"
 #include <cooperative_groups.h>
@@ -493,6 +494,177 @@ __device__ inline int32_t cb_emit_or_count_sweep(
     return n_tiles;
 }
 
+// Real roots of a t^2 + b t + c = 0 that lie in [lo, hi], folded into [t_min, t_max].
+// A slightly negative discriminant (rounding at a tangency) counts as zero.
+__device__ inline void footprint_add_roots(
+    const double a,
+    const double b,
+    const double c,
+    const double lo,
+    const double hi,
+    double &t_min,
+    double &t_max
+) {
+    double roots[2];
+    int n = 0;
+    if (a == 0.0) {
+        if (b != 0.0) {
+            roots[n++] = -c / b;
+        }
+    } else {
+        double disc = b * b - 4.0 * a * c;
+        if (disc < 0.0 && disc > -1e-9 * (b * b + fabs(4.0 * a * c))) {
+            disc = 0.0;
+        }
+        if (disc >= 0.0) {
+            const double sq = sqrt(disc);
+            roots[n++] = (-b - sq) / (2.0 * a);
+            roots[n++] = (-b + sq) / (2.0 * a);
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        if (roots[i] >= lo && roots[i] <= hi) {
+            t_min = fmin(t_min, roots[i]);
+            t_max = fmax(t_max, roots[i]);
+        }
+    }
+}
+
+// Pixel box of the 2DGS footprint inside the rectangle [0, X] x [0, Y].
+//
+// A pixel p = (x, y, 1) reaches alpha >= 1/255 through the ray-splat
+// intersection iff its hit q = (u, v, 1) ~ M^{-1} p satisfies u^2 + v^2 <= tau2
+// (rasterize_to_pixels_2dgs, surfel_alpha). With N = adj(M) ~ M^{-1} this is
+// the conic f(p) = (N p)^T diag(1, 1, -tau2) (N p) <= 0 on screen: an ellipse,
+// or a hyperbola / parabola when the splat crosses the camera plane. The sign of
+// the scale of N p does not matter, so the test holds for every case.
+//
+// The extremes of x and y over {f <= 0} cut by the rectangle lie at rectangle
+// corners inside the region, at crossings of the conic with the rectangle edges,
+// or at the conic's own vertical / horizontal tangent points. Returns false when
+// the conic is degenerate; the caller then keeps its coarse box. Returns true
+// with an empty box (x0 > x1) when no pixel of the rectangle is reached.
+__device__ inline bool surfel_footprint_box(
+    const float *__restrict__ M, // row-major ray transform, rows M_u, M_v, M_w
+    const double tau2,
+    const double X,
+    const double Y,
+    double &x0,
+    double &y0,
+    double &x1,
+    double &y1
+) {
+    const double u[3] = {M[0], M[1], M[2]};
+    const double v[3] = {M[3], M[4], M[5]};
+    const double w[3] = {M[6], M[7], M[8]};
+    // columns of adj(M): v x w, w x u, u x v
+    double col[3][3] = {
+        {v[1] * w[2] - v[2] * w[1], v[2] * w[0] - v[0] * w[2], v[0] * w[1] - v[1] * w[0]},
+        {w[1] * u[2] - w[2] * u[1], w[2] * u[0] - w[0] * u[2], w[0] * u[1] - w[1] * u[0]},
+        {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]},
+    };
+    // P_jk = col_j^T diag(1, 1, -tau2) col_k
+    double P[3][3];
+    double scale = 0.0;
+    for (int j = 0; j < 3; ++j) {
+        for (int k = 0; k < 3; ++k) {
+            P[j][k] = col[j][0] * col[k][0] + col[j][1] * col[k][1] -
+                      tau2 * col[j][2] * col[k][2];
+            scale = fmax(scale, fabs(P[j][k]));
+        }
+    }
+    if (!(scale > 0.0) || !isfinite(scale)) {
+        return false;
+    }
+    // f = a x^2 + 2 b x y + c y^2 + 2 d x + 2 e y + g
+    const double a = P[0][0] / scale, b = P[0][1] / scale, c = P[1][1] / scale;
+    const double d = P[0][2] / scale, e = P[1][2] / scale, g = P[2][2] / scale;
+    if (a == 0.0 || c == 0.0) {
+        return false;
+    }
+    auto f = [&](double x, double y) {
+        return a * x * x + 2.0 * b * x * y + c * y * y + 2.0 * d * x + 2.0 * e * y + g;
+    };
+
+    x0 = y0 = INFINITY;
+    x1 = y1 = -INFINITY;
+    const double xs[2] = {0.0, X};
+    const double ys[2] = {0.0, Y};
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            if (f(xs[i], ys[j]) <= 0.0) {
+                x0 = fmin(x0, xs[i]);
+                x1 = fmax(x1, xs[i]);
+                y0 = fmin(y0, ys[j]);
+                y1 = fmax(y1, ys[j]);
+            }
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        // vertical edge x = xs[i]: c y^2 + 2 (b x + e) y + (a x^2 + 2 d x + g) = 0
+        double t0 = INFINITY, t1 = -INFINITY;
+        footprint_add_roots(
+            c, 2.0 * (b * xs[i] + e), a * xs[i] * xs[i] + 2.0 * d * xs[i] + g, 0.0, Y, t0, t1
+        );
+        if (t0 <= t1) {
+            x0 = fmin(x0, xs[i]);
+            x1 = fmax(x1, xs[i]);
+            y0 = fmin(y0, t0);
+            y1 = fmax(y1, t1);
+        }
+        // horizontal edge y = ys[i]
+        t0 = INFINITY, t1 = -INFINITY;
+        footprint_add_roots(
+            a, 2.0 * (b * ys[i] + d), c * ys[i] * ys[i] + 2.0 * e * ys[i] + g, 0.0, X, t0, t1
+        );
+        if (t0 <= t1) {
+            y0 = fmin(y0, ys[i]);
+            y1 = fmax(y1, ys[i]);
+            x0 = fmin(x0, t0);
+            x1 = fmax(x1, t1);
+        }
+    }
+    // Tangent points inside the rectangle. Vertical tangents (df/dy = 0,
+    // y = -(b x + e) / c): (a c - b^2) x^2 + 2 (c d - b e) x + (c g - e^2) = 0.
+    const double det = a * c - b * b;
+    {
+        double t0 = INFINITY, t1 = -INFINITY;
+        footprint_add_roots(det, 2.0 * (c * d - b * e), c * g - e * e, 0.0, X, t0, t1);
+        const double ts[2] = {t0, t1};
+        for (int i = 0; i < 2; ++i) {
+            if (!(ts[i] >= 0.0 && ts[i] <= X)) {
+                continue;
+            }
+            const double y = -(b * ts[i] + e) / c;
+            if (y >= 0.0 && y <= Y) {
+                x0 = fmin(x0, ts[i]);
+                x1 = fmax(x1, ts[i]);
+                y0 = fmin(y0, y);
+                y1 = fmax(y1, y);
+            }
+        }
+    }
+    {
+        // horizontal tangents (df/dx = 0, x = -(b y + d) / a)
+        double t0 = INFINITY, t1 = -INFINITY;
+        footprint_add_roots(det, 2.0 * (a * e - b * d), a * g - d * d, 0.0, Y, t0, t1);
+        const double ts[2] = {t0, t1};
+        for (int i = 0; i < 2; ++i) {
+            if (!(ts[i] >= 0.0 && ts[i] <= Y)) {
+                continue;
+            }
+            const double x = -(b * ts[i] + d) / a;
+            if (x >= 0.0 && x <= X) {
+                y0 = fmin(y0, ts[i]);
+                y1 = fmax(y1, ts[i]);
+                x0 = fmin(x0, x);
+                x1 = fmax(x1, x);
+            }
+        }
+    }
+    return true;
+}
+
 template <typename T>
 __global__ void isect_tiles(
     // if the data is [C, N, ...] or [nnz, ...] (packed)
@@ -610,6 +782,57 @@ __global__ void isect_tiles(
                 q11
             );
             // If derivation fails, fall back to coarse radius-box traversal.
+        }
+    }
+
+    // 2DGS Compact Box without an ellipse (the conic derivation failed, e.g. a
+    // splat crossing the camera plane or a very large footprint): instead of the
+    // whole coarse box, keep the tiles that hold a pixel the splat reaches, either
+    // through the ray-splat intersection or the screen-space low-pass disk, at the
+    // Compact Box threshold. The test runs in double precision, so it is kept for
+    // coarse boxes of more than FOOTPRINT_MIN_TILES tiles, where it can save work.
+    constexpr uint32_t FOOTPRINT_MIN_TILES = 16;
+    if (compact_box && ray_transforms != nullptr && !cb_skip_all && !cb_can_prune &&
+        tile_min.x < tile_max.x && tile_min.y < tile_max.y &&
+        (tile_max.x - tile_min.x) * (tile_max.y - tile_min.y) > FOOTPRINT_MIN_TILES) {
+        const double tau2 = static_cast<double>(cb_tau2);
+        float M[9];
+        for (int k = 0; k < 9; ++k) {
+            M[k] = static_cast<float>(ray_transforms[9 * idx + k]);
+        }
+        const double X = static_cast<double>(tile_width) * tile_size;
+        const double Y = static_cast<double>(tile_height) * tile_size;
+        double bx0, by0, bx1, by1;
+        const bool known = surfel_footprint_box(M, tau2, X, Y, bx0, by0, bx1, by1);
+        if (known) {
+            // low-pass disk FILTER_INV_SQUARE |p - mean2d|^2 <= tau2
+            const double r = sqrt(tau2 / FILTER_INV_SQUARE);
+            const double dx0 = fmax(static_cast<double>(mean2d.x) - r, 0.0);
+            const double dx1 = fmin(static_cast<double>(mean2d.x) + r, X);
+            const double dy0 = fmax(static_cast<double>(mean2d.y) - r, 0.0);
+            const double dy1 = fmin(static_cast<double>(mean2d.y) + r, Y);
+            if (dx0 <= dx1 && dy0 <= dy1) {
+                bx0 = fmin(bx0, dx0);
+                bx1 = fmax(bx1, dx1);
+                by0 = fmin(by0, dy0);
+                by1 = fmax(by1, dy1);
+            }
+        }
+        if (known) {
+            if (bx0 > bx1 || by0 > by1) {
+                tile_max = tile_min;
+            } else {
+                // one pixel of margin against rounding at the boundary
+                const double ts = static_cast<double>(tile_size);
+                const uint32_t fx0 = static_cast<uint32_t>(fmax(floor((bx0 - 1.0) / ts), 0.0));
+                const uint32_t fy0 = static_cast<uint32_t>(fmax(floor((by0 - 1.0) / ts), 0.0));
+                const uint32_t fx1 = static_cast<uint32_t>(fmax(floor((bx1 + 1.0) / ts) + 1.0, 0.0));
+                const uint32_t fy1 = static_cast<uint32_t>(fmax(floor((by1 + 1.0) / ts) + 1.0, 0.0));
+                tile_min.x = max(tile_min.x, fx0);
+                tile_min.y = max(tile_min.y, fy0);
+                tile_max.x = max(tile_min.x, min(tile_max.x, fx1));
+                tile_max.y = max(tile_min.y, min(tile_max.y, fy1));
+            }
         }
     }
 

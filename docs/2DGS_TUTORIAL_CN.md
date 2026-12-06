@@ -752,15 +752,16 @@ P_h = [[s_u t_u,  s_v t_v,  p_k],
 
 它把 `(u, v, 1)ᵀ` 映到 splat 点的世界系齐次坐标 `(P(u, v), 1)ᵀ`（第 3 节）。于是 `uv_to_cam = [R | t] · P_h`，`M = K · [R | t] · P_h`。下面的 `v_M` 指 8.3 节累加完成后的结果。
 
-- **viewmats**（`_v_viewmats_2dgs_unpacked`）：`v_[R | t] = Kᵀ · v_M · P_hᵀ`，再加上 CUDA 里直接算出的法向项（法向 `R t_w` 对 `R` 的梯度）。
-- **Ks**（`_grad_K_2dgs_*`）：记 `uv_to_cam[i]`、`v_M[i]` 为第 i 行。由 `uv_to_cam = K⁻¹ M`，`M` 的第 0 行是 `fx · uv_to_cam[0] + cx · uv_to_cam[2]`，第 1 行是 `fy · uv_to_cam[1] + cy · uv_to_cam[2]`，所以（`·` 是点积）
+- **viewmats**：`v_[R | t] = Kᵀ · v_M · P_hᵀ`，再加上法向项（法向 `R t_w` 对 `R` 的梯度）。
+- **Ks**：记 `uv_to_cam[i]`、`v_M[i]` 为第 i 行。由 `uv_to_cam = K⁻¹ M`，`M` 的第 0 行是 `fx · uv_to_cam[0] + cx · uv_to_cam[2]`，第 1 行是 `fy · uv_to_cam[1] + cy · uv_to_cam[2]`，所以（`·` 是点积）
 
   ```text
   v_fx = uv_to_cam[0] · v_M[0],        v_cx = uv_to_cam[2] · v_M[0]
   v_fy = uv_to_cam[1] · v_M[1],        v_cy = uv_to_cam[2] · v_M[1]
   ```
 
-  只对 `radii > 0` 的条目求和。具体实现由环境变量 `GSPLAT_GRAD_K_2DGS_IMPL` 选择：`reference`、`direct` 或 `visible_single_camera`（默认），测试保证它们和 `reference` 一致。
+  只对 `radii > 0` 的条目求和。
+- 非 packed 模式下，这两项都在 `fully_fused_projection_bwd_2dgs` 的 kernel 里逐个 splat 算出，按相机做 warp 归约后原子累加。packed 模式仍在 Python 里计算。
 - **packed 模式**同样用 8.3 节的总梯度 `v_M`，但 `viewmats` 的梯度没有法向项（docstring 里有警告）。
 - 两种模式都会把相机梯度中的 NaN 和 Inf 置为 0。
 
