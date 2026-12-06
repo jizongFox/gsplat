@@ -379,11 +379,13 @@ __device__ inline int32_t cb_emit_or_count_sweep(
                     static_cast<int32_t>(floor(v_min / tsize))
                 )
             );
+            // Add 1 before converting: the conversion saturates an infinite
+            // v_max (tau2 = inf), but INT32_MAX + 1 would overflow.
             int32_t ty_max = min(
                 rect_max_y,
                 max(
                     rect_min_y,
-                    static_cast<int32_t>(floor(v_max / tsize)) + 1
+                    static_cast<int32_t>(floor(v_max / tsize) + 1)
                 )
             );
             if (ty_max <= ty_min) {
@@ -467,11 +469,12 @@ __device__ inline int32_t cb_emit_or_count_sweep(
                     static_cast<int32_t>(floor(v_min / tsize))
                 )
             );
+            // Add 1 before converting, as for ty_max above.
             int32_t tx_max = min(
                 rect_max_x,
                 max(
                     rect_min_x,
-                    static_cast<int32_t>(floor(v_max / tsize)) + 1
+                    static_cast<int32_t>(floor(v_max / tsize) + 1)
                 )
             );
             if (tx_max <= tx_min) {
@@ -585,20 +588,17 @@ __global__ void isect_tiles(
         if (cb_tau2 <= static_cast<OpT>(0.0)) {
             cb_skip_all = true;
         } else if (conics != nullptr) {
-            // 3DGS path: use projected conic directly.
+            // 3DGS path: use projected conic directly. Prune only with a
+            // positive definite conic. Test det's sign, not its size:
+            // det(Q) = 1 / det(Sigma2D) is tiny for a large Gaussian. Otherwise
+            // fall back to the coarse radius box, as the 2DGS path does.
             q00 = conics[3 * idx];
             q01 = conics[3 * idx + 1];
             q11 = conics[3 * idx + 2];
-
-            constexpr OpT cb_eps = static_cast<OpT>(1e-12);
             const OpT det = q00 * q11 - q01 * q01;
             cb_can_prune = (q00 > static_cast<OpT>(0.0)) &&
-                           (q11 > static_cast<OpT>(0.0)) && (det > cb_eps);
-
-            // Keep FastGS-aligned behavior for 3DGS: invalid conics are skipped.
-            if (!cb_can_prune) {
-                cb_skip_all = true;
-            }
+                           (q11 > static_cast<OpT>(0.0)) &&
+                           (det > static_cast<OpT>(0.0)) && isfinite(det);
         } else if (ray_transforms != nullptr) {
             // 2DGS path: derive a conic approximation from ray transforms.
             cb_can_prune = cb_derive_q_from_ray_transform(

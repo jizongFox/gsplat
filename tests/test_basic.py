@@ -621,35 +621,26 @@ def test_isect_compact_box(test_data):
     conics[..., 0] = 1.0
     conics[..., 2] = 1.0
 
-    base_tiles, base_isect_ids, base_flatten_ids = isect_tiles(
-        means2d, radii, depths, tile_size, tile_width, tile_height
-    )
-    loose_tiles, loose_isect_ids, loose_flatten_ids = isect_tiles(
-        means2d,
-        radii,
-        depths,
-        tile_size,
-        tile_width,
-        tile_height,
-        opacities=opacities,
-        conics=conics,
-        compact_box=True,
-        compact_box_tau2=1e9,
-        compact_box_impl="rect_min",
-    )
-    loose_sweep_tiles, loose_sweep_isect_ids, loose_sweep_flatten_ids = isect_tiles(
-        means2d,
-        radii,
-        depths,
-        tile_size,
-        tile_width,
-        tile_height,
-        opacities=opacities,
-        conics=conics,
-        compact_box=True,
-        compact_box_tau2=1e9,
-        compact_box_impl="sweep",
-    )
+    base = isect_tiles(means2d, radii, depths, tile_size, tile_width, tile_height)
+    base_tiles, base_isect_ids, base_flatten_ids = base
+    # A loose enough threshold, infinite included, keeps the coarse radius box.
+    for tau2 in (1e9, float("inf")):
+        for impl in ("rect_min", "sweep"):
+            loose = isect_tiles(
+                means2d,
+                radii,
+                depths,
+                tile_size,
+                tile_width,
+                tile_height,
+                opacities=opacities,
+                conics=conics,
+                compact_box=True,
+                compact_box_tau2=tau2,
+                compact_box_impl=impl,
+            )
+            for expected, actual in zip(base, loose):
+                torch.testing.assert_close(actual, expected, msg=f"{impl} tau2={tau2}")
     tight_tiles, tight_isect_ids, tight_flatten_ids = isect_tiles(
         means2d,
         radii,
@@ -664,12 +655,6 @@ def test_isect_compact_box(test_data):
         compact_box_impl="rect_min",
     )
 
-    torch.testing.assert_close(base_tiles, loose_tiles)
-    torch.testing.assert_close(base_isect_ids, loose_isect_ids)
-    torch.testing.assert_close(base_flatten_ids, loose_flatten_ids)
-    torch.testing.assert_close(base_tiles, loose_sweep_tiles)
-    torch.testing.assert_close(base_isect_ids, loose_sweep_isect_ids)
-    torch.testing.assert_close(base_flatten_ids, loose_sweep_flatten_ids)
     assert tight_tiles.sum() <= base_tiles.sum()
     assert tight_isect_ids.numel() <= base_isect_ids.numel()
     assert tight_flatten_ids.numel() <= base_flatten_ids.numel()
@@ -729,7 +714,7 @@ def test_isect_compact_box_opacity_sensitive(test_data):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
-def test_isect_compact_box_invalid_conic_skip(test_data):
+def test_isect_compact_box_invalid_conic_keeps_coarse_box(test_data):
     from gsplat.cuda._wrapper import isect_tiles
 
     torch.manual_seed(2)
@@ -778,10 +763,55 @@ def test_isect_compact_box_invalid_conic_skip(test_data):
         compact_box_impl="sweep",
     )
 
-    assert torch.count_nonzero(invalid_tiles[0]).item() == 0
-    assert invalid_tiles.sum() <= valid_tiles.sum()
-    assert invalid_isect_ids.numel() <= valid_isect_ids.numel()
-    assert invalid_flatten_ids.numel() <= valid_flatten_ids.numel()
+    base_tiles, _, _ = isect_tiles(
+        means2d, radii, depths, tile_size, tile_width, tile_height
+    )
+    # A conic that is not positive definite cannot bound the footprint, so the
+    # Gaussians of camera 0 keep their coarse radius boxes.
+    torch.testing.assert_close(invalid_tiles[0], base_tiles[0])
+    torch.testing.assert_close(invalid_tiles[1], valid_tiles[1])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("impl", ["rect_min", "sweep"])
+def test_rasterization_compact_box_keeps_large_gaussians(impl: str):
+    from gsplat.rendering import rasterization
+
+    # Compact Box must not change the image. The first Gaussian is about
+    # 1700 px wide on screen, so det(conic) = 1 / det(Sigma2D) is ~1e-13.
+    torch.manual_seed(0)
+    N, width, height = 64, 64, 48
+    means = torch.randn(N, 3, device=device) * 0.5
+    means[:, 2] += 3.0
+    scales = torch.rand(N, 3, device=device) * 0.05 + 0.01
+    means[0] = torch.tensor([0.0, 0.0, 3.0], device=device)
+    scales[0] = 50.0
+    quats = torch.randn(N, 4, device=device)
+    opacities = torch.rand(N, device=device) * 0.5 + 0.2
+    colors = torch.rand(N, 3, device=device)
+    viewmats = torch.eye(4, device=device)[None]
+    Ks = torch.tensor(
+        [[[100.0, 0.0, 32.0], [0.0, 100.0, 24.0], [0.0, 0.0, 1.0]]], device=device
+    )
+
+    def render(compact_box: bool):
+        colors_, alphas, _ = rasterization(
+            means,
+            quats,
+            scales,
+            opacities,
+            colors,
+            viewmats,
+            Ks,
+            width,
+            height,
+            compact_box=compact_box,
+            compact_box_impl=impl,
+        )
+        return colors_, alphas
+
+    for expected, actual in zip(render(False), render(True)):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
