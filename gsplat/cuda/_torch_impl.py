@@ -271,7 +271,7 @@ def _fully_fused_projection(
     far_plane: float = 1e10,
     calc_compensations: bool = False,
     camera_model: Literal["pinhole", "ortho", "fisheye"] = "pinhole",
-    camera_params: Optional[Dict[str, float]] = None,
+    camera_params: Optional[Dict[str, Tensor]] = None,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]]:
     """PyTorch implementation of `gsplat.cuda._wrapper.fully_fused_projection()`
 
@@ -279,6 +279,9 @@ def _fully_fused_projection(
 
         This is a minimal implementation of fully fused version, which has more
         arguments. Not all arguments are supported.
+
+    `camera_params` holds the fisheye `distort_params` ([4], k1..k4), which the
+    CUDA projection does not support; the other camera models ignore it.
     """
     means_c, covars_c = _world_to_cam(means, covars, viewmats)
 
@@ -324,8 +327,6 @@ def _fully_fused_projection(
     b = (covars2d[..., 0, 0] + covars2d[..., 1, 1]) / 2  # (...,)
     v1 = b + torch.sqrt(torch.clamp(b**2 - det, min=0.01))  # (...,)
     radius = 3.0 * torch.sqrt(v1)  # (...,)
-    # v2 = b - torch.sqrt(torch.clamp(b**2 - det, min=0.01))  # (...,)
-    # radius = 3.0 * torch.sqrt(torch.max(v1, v2))  # (...,)
 
     valid = (det > 0) & (depths > near_plane) & (depths < far_plane)
     radius[~valid] = 0.0

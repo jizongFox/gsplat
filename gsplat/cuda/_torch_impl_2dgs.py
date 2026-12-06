@@ -96,11 +96,12 @@ def _fully_fused_projection_2dgs(
     )  # [C, N, 2]
 
     depths = means_c[..., 2]  # [C, N]
-    radius = torch.ceil(3.0 * torch.max(extents, dim=-1).values)  # (C, N)
+    radius = 3.0 * torch.max(extents, dim=-1).values  # (C, N)
 
     valid = valid.squeeze(-1) & (depths > near_plane) & (depths < far_plane)
     radius[~valid] = 0.0
 
+    # cull with the unrounded radius, as the CUDA projection does
     inside = (
         (means2d[..., 0] + radius > 0)
         & (means2d[..., 0] - radius < width)
@@ -108,7 +109,7 @@ def _fully_fused_projection_2dgs(
         & (means2d[..., 1] - radius < height)
     )
     radius[~inside] = 0.0
-    radii = radius.int()
+    radii = torch.ceil(radius).int()
     return radii, means2d, depths, ray_transform_T, normals, T_cl2
 
 
