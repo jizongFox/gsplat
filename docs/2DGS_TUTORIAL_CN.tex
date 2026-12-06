@@ -899,16 +899,16 @@ $\grad{M}_{\text{rast}}$ 相加，得到返回的 \code{ray_transforms} 收到�
 它把 $(u, v, 1)\T$ 映到 splat 点的世界系齐次坐标 $(P(u, v), 1)\T$（第~\ref{sec:geometry} 节）。于是 $U = [R \mid \vect{t}]\, P_h$，
 $M = K\, [R \mid \vect{t}]\, P_h$。下面的 $\grad{M}$ 指第~\ref{sec:proj-bwd} 节累加完成后的结果。
 \begin{itemize}
-\item \textbf{viewmats}（\code{_v_viewmats_2dgs_unpacked}）：$\grad{[R \mid \vect{t}]} = K\T \grad{M} P_h\T$，再加上 CUDA
-  里直接算出的法向项（法向 $R\vect{t}_w$ 对 $R$ 的梯度）。
-\item \textbf{Ks}（\code{_grad_K_2dgs_*}）：记 $U_i$、$\grad{M}_i$ 为第 $i$ 行。由 $U = K^{-1} M$，$M$ 的第 0 行是
+\item \textbf{viewmats}：$\grad{[R \mid \vect{t}]} = K\T \grad{M} P_h\T$，再加上法向项（法向 $R\vect{t}_w$ 对 $R$ 的梯度）。
+\item \textbf{Ks}：记 $U_i$、$\grad{M}_i$ 为第 $i$ 行。由 $U = K^{-1} M$，$M$ 的第 0 行是
   $f_x U_0 + c_x U_2$，第 1 行是 $f_y U_1 + c_y U_2$，所以（$\cdot$ 是点积）
   \begin{equation}
     \grad{f}_x = U_0 \cdot \grad{M}_0, \quad \grad{c}_x = U_2 \cdot \grad{M}_0, \quad
     \grad{f}_y = U_1 \cdot \grad{M}_1, \quad \grad{c}_y = U_2 \cdot \grad{M}_1,
   \end{equation}
-  只对 \code{radii > 0} 的条目求和。具体实现由环境变量 \code{GSPLAT_GRAD_K_2DGS_IMPL} 选择：\code{reference}、
-  \code{direct} 或 \code{visible_single_camera}（默认），测试保证它们和 \code{reference} 一致。
+  只对 \code{radii > 0} 的条目求和。
+\item 非 packed 模式下，这两项都在 \code{fully_fused_projection_bwd_2dgs} 的 kernel 里逐个 splat 算出，按相机做 warp
+  归约后原子累加。packed 模式仍在 Python 里计算。
 \item \textbf{packed 模式}同样用第~\ref{sec:proj-bwd} 节的总梯度 $\grad{M}$，但 \code{viewmats} 的梯度没有法向项（docstring 里有警告）。
 \item 两种模式都会把相机梯度中的 NaN 和 Inf 置为 0。
 \end{itemize}

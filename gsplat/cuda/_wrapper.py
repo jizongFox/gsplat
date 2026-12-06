@@ -1588,73 +1588,6 @@ class _SphericalHarmonics(torch.autograd.Function):
 
 
 ###### 2DGS ######
-def _grad_K_2dgs_reference(
-    *,
-    Ks: Tensor,
-    ray_transforms: Tensor,
-    v_ray_transforms: Tensor,
-    radii: Tensor,
-) -> Tensor:
-    uv_to_cam = Ks.inverse().unsqueeze(1) @ ray_transforms
-    visibility_filter = radii > 0
-
-    dM_dfx = torch.zeros_like(uv_to_cam)
-    dM_dfy = torch.zeros_like(uv_to_cam)
-    dM_dcx = torch.zeros_like(uv_to_cam)
-    dM_dcy = torch.zeros_like(uv_to_cam)
-    dM_dfx[:, :, :, 0] = uv_to_cam[:, :, 0]
-    dM_dfy[:, :, :, 1] = uv_to_cam[:, :, 1]
-    dM_dcx[:, :, :, 0] = uv_to_cam[:, :, 2]
-    dM_dcy[:, :, :, 1] = uv_to_cam[:, :, 2]
-
-    dM_dK = torch.stack([dM_dfx, dM_dfy, dM_dcx, dM_dcy], dim=-1)
-    dM_dK *= visibility_filter.unsqueeze(-1).unsqueeze(-1).unsqueeze(-1).to(
-        dtype=dM_dK.dtype
-    )
-    grad_k = torch.einsum(
-        "cnijk,cnij->ck", dM_dK, v_ray_transforms.transpose(-1, -2)
-    )
-
-    grad_K = torch.zeros_like(Ks)
-    grad_K[:, 0, 0] = grad_k[:, 0]
-    grad_K[:, 1, 1] = grad_k[:, 1]
-    grad_K[:, 0, 2] = grad_k[:, 2]
-    grad_K[:, 1, 2] = grad_k[:, 3]
-    return grad_K
-
-
-def _grad_K_2dgs_direct(
-    *,
-    Ks: Tensor,
-    ray_transforms: Tensor,
-    v_ray_transforms: Tensor,
-    radii: Tensor,
-) -> Tensor:
-    uv_to_cam = Ks.inverse().unsqueeze(1) @ ray_transforms
-    visible = (radii > 0).to(dtype=uv_to_cam.dtype)
-
-    grad_k = torch.empty(Ks.shape[0], 4, device=Ks.device, dtype=Ks.dtype)
-    grad_k[:, 0] = (
-        (uv_to_cam[:, :, 0, :] * v_ray_transforms[:, :, 0, :]).sum(dim=-1) * visible
-    ).sum(dim=1)
-    grad_k[:, 1] = (
-        (uv_to_cam[:, :, 1, :] * v_ray_transforms[:, :, 1, :]).sum(dim=-1) * visible
-    ).sum(dim=1)
-    grad_k[:, 2] = (
-        (uv_to_cam[:, :, 2, :] * v_ray_transforms[:, :, 0, :]).sum(dim=-1) * visible
-    ).sum(dim=1)
-    grad_k[:, 3] = (
-        (uv_to_cam[:, :, 2, :] * v_ray_transforms[:, :, 1, :]).sum(dim=-1) * visible
-    ).sum(dim=1)
-
-    grad_K = torch.zeros_like(Ks)
-    grad_K[:, 0, 0] = grad_k[:, 0]
-    grad_K[:, 1, 1] = grad_k[:, 1]
-    grad_K[:, 0, 2] = grad_k[:, 2]
-    grad_K[:, 1, 2] = grad_k[:, 3]
-    return grad_K
-
-
 def _grad_K_2dgs_packed_direct(
     *,
     Ks: Tensor,
@@ -1682,29 +1615,6 @@ def _grad_K_2dgs_packed_direct(
     grad_K[:, 0, 2] = grad_k_accum[:, 2]
     grad_K[:, 1, 2] = grad_k_accum[:, 3]
     return grad_K
-
-
-@torch.no_grad()
-def _v_viewmats_2dgs_unpacked(
-    *,
-    means: Tensor,
-    quats: Tensor,
-    scales: Tensor,
-    viewmats: Tensor,
-    Ks: Tensor,
-    v_ray_transforms: Tensor,
-) -> Tensor:
-    C = Ks.shape[0]
-    N = means.shape[0]
-    Kt4 = torch.zeros(C, 4, 3, device=means.device, dtype=means.dtype)
-    Kt4[:, :3, :3] = Ks.transpose(-1, -2)
-
-    RS_wl = _quat_scale_to_matrix(quats, scales)
-    RS_t = torch.zeros(N, 3, 4, device=means.device, dtype=means.dtype)
-    RS_t[:, :2, :3] = RS_wl[:, :, :2].transpose(-1, -2)
-    RS_t[:, 2, :3] = means
-    RS_t[:, 2, 3] = 1
-    return torch.einsum("cab,cnbd,nde->cae", Kt4, v_ray_transforms, RS_t)
 
 
 @torch.no_grad()
@@ -1738,78 +1648,6 @@ def _v_viewmats_2dgs_packed(
     )
     v_viewmats.index_add_(0, camera_ids, v_viewmats_i.reshape(-1, 16))
     return v_viewmats.reshape_as(viewmats)
-
-
-def _grad_K_2dgs_visible_single_camera(
-    *,
-    Ks: Tensor,
-    ray_transforms: Tensor,
-    v_ray_transforms: Tensor,
-    radii: Tensor,
-) -> Tensor:
-    if Ks.shape[0] != 1:
-        return _grad_K_2dgs_direct(
-            Ks=Ks,
-            ray_transforms=ray_transforms,
-            v_ray_transforms=v_ray_transforms,
-            radii=radii,
-        )
-
-    visible = radii[0] > 0
-    if not bool(visible.any()):
-        return torch.zeros_like(Ks)
-
-    uv_to_cam = Ks.inverse().unsqueeze(1) @ ray_transforms[:, visible]
-    v_ray_transforms = v_ray_transforms[:, visible]
-
-    grad_k = torch.empty(Ks.shape[0], 4, device=Ks.device, dtype=Ks.dtype)
-    grad_k[:, 0] = (uv_to_cam[:, :, 0, :] * v_ray_transforms[:, :, 0, :]).sum(dim=(1, 2))
-    grad_k[:, 1] = (uv_to_cam[:, :, 1, :] * v_ray_transforms[:, :, 1, :]).sum(dim=(1, 2))
-    grad_k[:, 2] = (uv_to_cam[:, :, 2, :] * v_ray_transforms[:, :, 0, :]).sum(dim=(1, 2))
-    grad_k[:, 3] = (uv_to_cam[:, :, 2, :] * v_ray_transforms[:, :, 1, :]).sum(dim=(1, 2))
-
-    grad_K = torch.zeros_like(Ks)
-    grad_K[:, 0, 0] = grad_k[:, 0]
-    grad_K[:, 1, 1] = grad_k[:, 1]
-    grad_K[:, 0, 2] = grad_k[:, 2]
-    grad_K[:, 1, 2] = grad_k[:, 3]
-    return grad_K
-
-
-def _grad_K_2dgs_from_env(
-    *,
-    Ks: Tensor,
-    ray_transforms: Tensor,
-    v_ray_transforms: Tensor,
-    radii: Tensor,
-) -> Tensor:
-    impl = os.environ.get(
-        "GSPLAT_GRAD_K_2DGS_IMPL", os.environ.get("GSPLAT_GRAD_K_IMPL", "visible_single_camera")
-    ).lower()
-    if impl == "reference":
-        return _grad_K_2dgs_reference(
-            Ks=Ks,
-            ray_transforms=ray_transforms,
-            v_ray_transforms=v_ray_transforms,
-            radii=radii,
-        )
-    if impl == "direct":
-        return _grad_K_2dgs_direct(
-            Ks=Ks,
-            ray_transforms=ray_transforms,
-            v_ray_transforms=v_ray_transforms,
-            radii=radii,
-        )
-    if impl in {"visible", "visible_single_camera"}:
-        return _grad_K_2dgs_visible_single_camera(
-            Ks=Ks,
-            ray_transforms=ray_transforms,
-            v_ray_transforms=v_ray_transforms,
-            radii=radii,
-        )
-    raise ValueError(
-        "GSPLAT_GRAD_K_2DGS_IMPL must be one of: reference, direct, visible_single_camera"
-    )
 
 
 _Projection2DGSUnpacked = Tuple[
@@ -2091,16 +1929,7 @@ class _FullyFusedProjection2DGS(torch.autograd.Function):
             far_plane,
             radius_clip,
         )
-        ctx.save_for_backward(
-            means,
-            quats,
-            scales,
-            viewmats,
-            Ks,
-            radii,
-            ray_transforms,
-            normals,
-        )
+        ctx.save_for_backward(means, quats, scales, viewmats, Ks, radii)
         ctx.width = width
         ctx.height = height
         ctx.eps2d = eps2d
@@ -2111,21 +1940,11 @@ class _FullyFusedProjection2DGS(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, v_radii, v_means2d, v_depths, v_ray_transforms, v_normals):
-        (
-            means,
-            quats,
-            scales,
-            viewmats,
-            Ks,
-            radii,
-            ray_transforms,
-            normals,
-        ) = ctx.saved_tensors
+        means, quats, scales, viewmats, Ks, radii = ctx.saved_tensors
         width = ctx.width
         height = ctx.height
 
-        v_ray_transforms = v_ray_transforms.contiguous()
-        v_means, v_quats, v_scales, v_viewmats_direct = _make_lazy_cuda_func(
+        v_means, v_quats, v_scales, v_viewmats, grad_K = _make_lazy_cuda_func(
             "fully_fused_projection_bwd_2dgs"
         )(
             means,
@@ -2137,8 +1956,9 @@ class _FullyFusedProjection2DGS(torch.autograd.Function):
             height,
             radii,
             v_normals.contiguous(),
-            v_ray_transforms,
+            v_ray_transforms.contiguous(),
             ctx.needs_input_grad[3],  # viewmats_requires_grad
+            ctx.needs_input_grad[4],  # Ks_requires_grad
         )
         if not ctx.needs_input_grad[0]:
             v_means = None
@@ -2146,27 +1966,6 @@ class _FullyFusedProjection2DGS(torch.autograd.Function):
             v_quats = None
         if not ctx.needs_input_grad[2]:
             v_scales = None
-        if not ctx.needs_input_grad[3]:
-            v_viewmats = None
-        else:
-            v_viewmats = _v_viewmats_2dgs_unpacked(
-                means=means,
-                quats=quats,
-                scales=scales,
-                viewmats=viewmats,
-                Ks=Ks,
-                v_ray_transforms=v_ray_transforms,
-            )
-            v_viewmats = v_viewmats + v_viewmats_direct
-        if not ctx.needs_input_grad[4]:
-            grad_K = None
-        else:
-            grad_K = _grad_K_2dgs_from_env(
-                Ks=Ks,
-                ray_transforms=ray_transforms,
-                v_ray_transforms=v_ray_transforms,
-                radii=radii,
-            )
 
         if isinstance(v_viewmats, torch.Tensor):
             v_viewmats = torch.nan_to_num(
