@@ -1157,11 +1157,13 @@ def rasterization_2dgs(
         None. Shape [C, height, width, 3], squeezed to [height, width, 3] for C=1.
 
         **render_distort**: Weighted L1 depth distortion in depth modes.
-        [C, height, width, 1].
+        [C, height, width, 1]. None with render_mode="RGB".
 
         **render_median**: The rendered median depth. [C, height, width, 1].
+        None with render_mode="RGB".
 
         **meta**: A dictionary of intermediate results of the rasterization.
+        Its `render_distort` is None with render_mode="RGB".
 
     Examples:
 
@@ -1186,8 +1188,8 @@ def rasterization_2dgs(
         torch.Size([1, 200, 300, 3]) torch.Size([1, 200, 300, 1])
         >>> print(normals.shape, surf_normals)
         torch.Size([1, 200, 300, 3]) None
-        >>> print (distort.shape, median_depth.shape)
-        torch.Size([1, 200, 300, 1]) torch.Size([1, 200, 300, 1])
+        >>> print (distort, median_depth)  # no depth in render_mode="RGB"
+        None None
         >>> print (meta.keys())
         dict_keys(['camera_ids', 'gaussian_ids', 'radii', 'means2d', 'depths', 'ray_transforms',
         'opacities', 'normals', 'tile_width', 'tile_height', 'tiles_per_gauss', 'isect_ids',
@@ -1345,6 +1347,11 @@ def rasterization_2dgs(
         distloss=distloss,
         forward=rasterize_forward,
     )
+    if render_mode == "RGB":
+        # The rasterizer reads the depth from the last channel, here a colour:
+        # the distortion and the median are no depths.
+        render_distort = None
+        render_median = None
     render_normals_from_depth = None
     if render_mode in ["ED", "RGB+ED"]:
         # normalize the accumulated depth to get the expected depth
