@@ -242,8 +242,8 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
             // volumetric rendering: colours, normals, distortion, median depth
             const int32_t g = id_batch[t];
             if (!pixel.blend(
-                    sa.alpha, colors + g * COLOR_DIM, normals + g * 3,
-                    out.distort != nullptr, batch_start + t
+                    sa.alpha, sa.z_hit, colors + g * COLOR_DIM,
+                    normals + g * 3, out.distort != nullptr, batch_start + t
                 )) {
                 done = true; // this pixel is done: exclusive
                 break;
@@ -260,6 +260,8 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
 
 template <uint32_t CDIM>
 std::tuple<
+    torch::Tensor,
+    torch::Tensor,
     torch::Tensor,
     torch::Tensor,
     torch::Tensor,
@@ -341,6 +343,14 @@ call_kernel_with_dim(
         {C, image_height, image_width, 1},
         means2d.options().dtype(torch::kFloat32)
     );
+    torch::Tensor render_hit_median = torch::empty(
+        {C, image_height, image_width, 1},
+        means2d.options().dtype(torch::kFloat32)
+    );
+    torch::Tensor render_hit_depth = torch::empty(
+        {C, image_height, image_width, 1},
+        means2d.options().dtype(torch::kFloat32)
+    );
     const SurfelOutputs<CDIM, float> outputs = {
         renders.data_ptr<float>(),
         alphas.data_ptr<float>(),
@@ -349,6 +359,8 @@ call_kernel_with_dim(
         render_median.data_ptr<float>(),
         last_ids.data_ptr<int32_t>(),
         median_ids.data_ptr<int32_t>(),
+        render_hit_median.data_ptr<float>(),
+        render_hit_depth.data_ptr<float>(),
     };
 
     at::cuda::CUDAStream stream = at::cuda::getCurrentCUDAStream();
@@ -376,7 +388,9 @@ call_kernel_with_dim(
             render_distort,
             render_median,
             last_ids,
-            median_ids
+            median_ids,
+            render_hit_median,
+            render_hit_depth
         );
     }
     const uint32_t shared_mem =
@@ -429,11 +443,15 @@ call_kernel_with_dim(
         render_distort,
         render_median,
         last_ids,
-        median_ids
+        median_ids,
+        render_hit_median,
+        render_hit_depth
     );
 }
 
 std::tuple<
+    torch::Tensor,
+    torch::Tensor,
     torch::Tensor,
     torch::Tensor,
     torch::Tensor,

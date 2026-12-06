@@ -1072,6 +1072,7 @@ def rasterization_2dgs(
     depth_mode: Literal["expected", "median"] = "expected",
     normals_coordinate: Literal["world", "camera"] = "world",
     rasterize_forward: Literal["pixel", "subtile"] = "pixel",
+    depth_source: Literal["center", "intersection"] = "center",
 ) -> Tuple[
     Tensor, Tensor, Tensor, Optional[Tensor], Optional[Tensor], Optional[Tensor], Dict
 ]:
@@ -1139,6 +1140,19 @@ def rasterization_2dgs(
         rasterize_forward: Forward kernel of the rasterizer, "pixel" (default) or
             "subtile" (same outputs), see `rasterize_to_pixels_2dgs(forward=...)`.
             "subtile" needs tile_size 16.
+        depth_source: The depth that the rendered depth ("D"/"ED" channel),
+            `render_median` and the depth normals derived from them show; it
+            changes no other output. The rasterizer renders both depths in one
+            pass, and meta holds both (see meta). "center" (default) is each
+            splat's centre camera Z. "intersection" is the intersection depth
+            z_hit, the camera Z where the pixel's ray hits the splat plane: "D"
+            is sum(T_i alpha_i z_hit_i), "ED" that over the accumulated opacity,
+            and the median the z_hit of the splat that brings the accumulated
+            opacity over 0.5. Where the screen-space low-pass filter, not the
+            splat itself, sets a splat's alpha (seen edge-on or smaller than a
+            pixel), z_hit is its centre Z. Tiles are sorted by centre depth, and
+            `distloss` uses centre depths. `depth_mode` still picks the depth for
+            the depth normals. render_mode="RGB" has no depth output.
 
     Returns:
         A tuple:
@@ -1161,8 +1175,13 @@ def rasterization_2dgs(
         **render_median**: The rendered median depth. [C, height, width, 1].
         None with render_mode="RGB".
 
-        **meta**: A dictionary of intermediate results of the rasterization.
-        Its `render_distort` is None with render_mode="RGB".
+        **meta**: A dictionary of intermediate results. In depth render modes
+            it holds both depths, whatever `depth_source`:
+            `render_depth_center` and `render_depth_intersection`, the blended
+            centre and intersection depth maps in D or ED units as
+            `render_mode` selects, and `render_median_center` and
+            `render_median_intersection`. All four are None with
+            render_mode="RGB", and so is `render_distort`.
 
     Examples:
 
@@ -1193,7 +1212,8 @@ def rasterization_2dgs(
         dict_keys(['camera_ids', 'gaussian_ids', 'radii', 'means2d', 'depths', 'ray_transforms',
         'opacities', 'normals', 'tile_width', 'tile_height', 'tiles_per_gauss', 'isect_ids',
         'flatten_ids', 'isect_offsets', 'width', 'height', 'tile_size', 'n_cameras', 'render_distort',
-        'gradient_2dgs'])
+        'gradient_2dgs', 'render_depth_center', 'render_depth_intersection',
+        'render_median_center', 'render_median_intersection'])
 
     """
     N = means.shape[0]
@@ -1205,6 +1225,7 @@ def rasterization_2dgs(
     assert viewmats.shape == (C, 4, 4), viewmats.shape
     assert Ks.shape == (C, 3, 3), Ks.shape
     assert render_mode in ["RGB", "D", "ED", "RGB+D", "RGB+ED"], render_mode
+    assert depth_source in ["center", "intersection"], depth_source
     if distloss:
         assert render_mode in [
             "D",
@@ -1330,7 +1351,9 @@ def rasterization_2dgs(
         render_alphas,
         render_normals,
         render_distort,
-        render_median,
+        render_median_center,
+        render_median_intersection,
+        render_depth_intersection,
     ) = rasterize_to_pixels_2dgs(
         means2d,
         ray_transforms,
@@ -1349,21 +1372,33 @@ def rasterization_2dgs(
         distloss=distloss,
         forward=rasterize_forward,
     )
+    # The rasterizer renders both depths: meta holds both, and depth_source
+    # picks the one that render_colors and render_median show.
     if render_mode == "RGB":
-        # The rasterizer reads the depth from the last channel, here a colour:
-        # the distortion and the median are no depths.
+        # No depth output: the rasterizer reads the centre depth from the last
+        # channel, here a colour, so the distortion and the centre median are
+        # no depths, and the intersection depths are left out alike.
         render_distort = None
+        render_depth_center = render_depth_intersection = None
+        render_median_center = render_median_intersection = None
         render_median = None
+    else:
+        # the depth modes put the centre depth in the last channel, which
+        # blends to D
+        raster_depth = render_colors[..., -1:]
+        render_depth_center = raster_depth
+        if render_mode in ["ED", "RGB+ED"]:
+            alpha = render_alphas.clamp(min=1e-10)
+            render_depth_center = render_depth_center / alpha
+            render_depth_intersection = render_depth_intersection / alpha
+        if depth_source == "center":
+            render_depth, render_median = render_depth_center, render_median_center
+        else:
+            render_depth = render_depth_intersection
+            render_median = render_median_intersection
+        if render_depth is not raster_depth:
+            render_colors = torch.cat([render_colors[..., :-1], render_depth], dim=-1)
     render_normals_from_depth = None
-    if render_mode in ["ED", "RGB+ED"]:
-        # normalize the accumulated depth to get the expected depth
-        render_colors = torch.cat(
-            [
-                render_colors[..., :-1],
-                render_colors[..., -1:] / render_alphas.clamp(min=1e-10),
-            ],
-            dim=-1,
-        )
     if render_mode in ["RGB+ED", "RGB+D"]:
         # render_depths = render_colors[..., -1:]
         if depth_mode == "expected":
@@ -1408,6 +1443,10 @@ def rasterization_2dgs(
         "n_cameras": C,
         "render_distort": render_distort,
         "gradient_2dgs": densify,  # This holds the gradient used for densification for 2dgs
+        "render_depth_center": render_depth_center,
+        "render_depth_intersection": render_depth_intersection,
+        "render_median_center": render_median_center,
+        "render_median_intersection": render_median_intersection,
     }
     if normals_coordinate == "world":
         render_normals = torch.einsum(

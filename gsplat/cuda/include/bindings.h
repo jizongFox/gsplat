@@ -374,7 +374,11 @@ fully_fused_projection_bwd_2dgs_tensor(
     const bool camera_requires_grad
 );
 
+// Returns colors, alphas, normals, distort, median, last_ids, median_ids,
+// hit_median and hit_depth: the planes of SurfelOutputs (raster_alpha_2dgs.cuh).
 std::tuple<
+    torch::Tensor,
+    torch::Tensor,
     torch::Tensor,
     torch::Tensor,
     torch::Tensor,
@@ -437,6 +441,8 @@ rasterize_to_pixels_bwd_2dgs_tensor(
     const torch::Tensor &v_render_normals, // [C, image_height, image_width, 3]
     const torch::Tensor &v_render_distort, // [C, image_height, image_width, 1]
     const torch::Tensor &v_render_median,  // [C, image_height, image_width, 1]
+    const torch::Tensor &v_render_hit_median, // [C, image_height, image_width, 1]
+    const torch::Tensor &v_render_hit_depth,  // [C, image_height, image_width, 1]
     // options
     bool absgrad
 );

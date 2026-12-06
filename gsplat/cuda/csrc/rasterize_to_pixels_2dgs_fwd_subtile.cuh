@@ -330,8 +330,8 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
             }
             const int32_t g = id_batch[t];
             if (!pixel.blend(
-                    sa.alpha, colors + g * COLOR_DIM, normals + g * 3,
-                    out.distort != nullptr, batch_start + t
+                    sa.alpha, sa.z_hit, colors + g * COLOR_DIM,
+                    normals + g * 3, out.distort != nullptr, batch_start + t
                 )) {
                 done = true; // this pixel is done: exclusive
                 break;
