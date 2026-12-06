@@ -50,7 +50,8 @@ torch::Tensor projected_surfel_radii_tensor(
     auto output = torch::zeros_like(raw_radii);
     const int64_t n = raw_radii.size(0);
     if (n) {
-        projected_surfel_radii_kernel<<<(n + 255) / 256, 256>>>(
+        projected_surfel_radii_kernel<<<(n + 255) / 256, 256, 0,
+                                        at::cuda::getCurrentCUDAStream()>>>(
             ray_transforms.data_ptr<float>(), raw_radii.data_ptr<int32_t>(),
             output.data_ptr<int32_t>(), n, width, height, radius_clip);
         TORCH_CHECK(cudaGetLastError() == cudaSuccess,

@@ -62,6 +62,9 @@ void selective_adam_update(
     GSPLAT_CHECK_INPUT(tiles_touched);
 
     const uint32_t cnt = N * M;
+    if (cnt == 0) {
+        return; // an empty grid is an invalid launch
+    }
     at::cuda::CUDAStream stream = at::cuda::getCurrentCUDAStream();
     selective_adam_update_kernel<float><<<(cnt + 255) / 256, 256, 0, stream>>>(
         param.data_ptr<float>(),

@@ -689,8 +689,11 @@ __global__ void isect_tiles(
     // Upper bits carry (camera, tile), lower 32 bits carry depth ordering key.
     const int64_t cid_enc = cid << (32 + tile_n_bits);
 
-    // Reinterpret depth bits and append to low 32 bits for stable depth sorting.
-    int64_t depth_id_enc = (int64_t) * (int32_t *)&(depths[idx]);
+    // The low 32 bits hold the depth's float bits for stable depth sorting.
+    // Narrow other float types first, and zero-extend so that a negative
+    // depth does not overwrite the (camera, tile) bits.
+    int64_t depth_id_enc =
+        static_cast<int64_t>(__float_as_uint(static_cast<float>(depths[idx])));
     int64_t cur_idx = (idx == 0) ? 0 : cum_tiles_per_gauss[idx - 1];
     if (cb_skip_all) {
         return;
@@ -1145,6 +1148,12 @@ torch::Tensor isect_offset_encode_tensor(
 ) {
     GSPLAT_DEVICE_GUARD(isect_ids);
     GSPLAT_CHECK_INPUT(isect_ids);
+    TORCH_CHECK(
+        isect_ids.size(0) <= std::numeric_limits<int32_t>::max(),
+        "isect_offset_encode: ",
+        isect_ids.size(0),
+        " tile intersections do not fit the int32 offsets"
+    );
 
     uint32_t n_isects = isect_ids.size(0);
     torch::Tensor offsets = torch::empty(

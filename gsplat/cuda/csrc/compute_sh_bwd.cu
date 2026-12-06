@@ -79,7 +79,9 @@ std::tuple<torch::Tensor, torch::Tensor> compute_sh_bwd_tensor(
     if (N) {
         compute_sh_bwd_kernel<float>
             <<<(N * 3 + GSPLAT_N_THREADS - 1) / GSPLAT_N_THREADS,
-               GSPLAT_N_THREADS>>>(
+               GSPLAT_N_THREADS,
+               0,
+               at::cuda::getCurrentCUDAStream()>>>(
                 N,
                 K,
                 degrees_to_use,

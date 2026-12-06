@@ -390,7 +390,8 @@ def _isect_tiles(
         index = cam_id * N + gauss_id
         curr_idx = cum_tiles_per_gauss[index - 1] if index > 0 else 0
 
-        depth_id = struct.unpack("i", struct.pack("f", depths[cam_id, gauss_id]))[0]
+        # unsigned, as the CUDA kernel zero-extends the depth bits
+        depth_id = struct.unpack("I", struct.pack("f", depths[cam_id, gauss_id]))[0]
 
         tile_min = tile_mins[cam_id, gauss_id]
         tile_max = tile_maxs[cam_id, gauss_id]
