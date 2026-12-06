@@ -443,6 +443,11 @@ def test_projection_2dgs_ray_transforms_grad_is_total(test_data, packed: bool):
     S_12 = (M[:, 1] * M[:, 2] * d).sum(-1)
     S_22 = (M[:, 2] * M[:, 2] * d).sum(-1)
     ref_means2d = torch.stack([S_02, S_12], dim=-1) / S_22[:, None]
+    # the forward values passed through must be these functions of M
+    torch.testing.assert_close(
+        means2d[visible].double(), ref_means2d.detach(), rtol=1e-5, atol=1e-3
+    )
+    torch.testing.assert_close(depths[visible].double(), M[:, 2, 2].detach())
     ref_loss = (
         (ref_means2d * v_means2d[visible].double()).sum()
         + (M[:, 2, 2] * v_depths[visible].double()).sum()

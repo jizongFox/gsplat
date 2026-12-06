@@ -3,6 +3,7 @@
 #include "helpers.cuh"
 #include "quat.cuh"
 #include "transform.cuh"
+#include "2dgs.cuh"
 
 #include <glm/gtc/matrix_access.hpp>
 
@@ -125,8 +126,8 @@ __global__ void fully_fused_projection_packed_fwd_2dgs_kernel(
             valid = false;
 
         // ellipse center: (S_02, S_12) / S_22
+        mean2d = surfel_center(M_u, M_v, M_w);
         const vec3<T> f = (1 / S_22) * dual_conic_diag;
-        mean2d = vec2<T>(sum(f * M_u * M_w), sum(f * M_v * M_w));
 
         // squared half width / height: mean2d^2 - (S_00, S_11) / S_22
         const vec2<T> S_00_11_over_S_22 = {sum(f * M_u * M_u), sum(f * M_v * M_v)};

@@ -2,11 +2,25 @@
 #define GSPLAT_CUDA_2DGS_CUH
 
 #include "types.cuh"
+#include "helpers.cuh"
 #include "quat.cuh"
 
 #define FILTER_INV_SQUARE 2.0f
 
 namespace gsplat {
+
+// Centre of the projected 1-sigma footprint of a surfel whose ray transform M
+// has rows M_u, M_v, M_w: (S_02, S_12) / S_22 with the dual conic
+// S = M diag(1, 1, -1) M^T; see fully_fused_projection_2dgs_fwd.cu. The
+// projection kernels cull with it and output it as means2d; surfel_center_vjp
+// below is its VJP. Requires S_22 != 0.
+template <typename T>
+inline __device__ vec2<T>
+surfel_center(const vec3<T> M_u, const vec3<T> M_v, const vec3<T> M_w) {
+    const vec3<T> dual_conic_diag = vec3<T>(1.0f, 1.0f, -1.0f);
+    const vec3<T> f = (1 / sum(dual_conic_diag * M_w * M_w)) * dual_conic_diag;
+    return vec2<T>(sum(f * M_u * M_w), sum(f * M_v * M_w));
+}
 
 // VJP of the splat-centre outputs that the projection derives from the ray
 // transform M (row-major rows M_u, M_v, M_w; see fully_fused_projection_2dgs_fwd.cu):

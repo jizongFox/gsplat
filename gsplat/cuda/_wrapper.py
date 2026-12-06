@@ -1972,8 +1972,30 @@ def fully_fused_projection_2dgs(
     viewmats = viewmats.contiguous()
     Ks = Ks.contiguous()
     if packed:
-        camera_ids, gaussian_ids, radii, means2d, depths, ray_transforms, normals = (
-            _FullyFusedProjectionPacked2DGS.apply(
+        (
+            camera_ids,
+            gaussian_ids,
+            radii,
+            means2d_fwd,
+            depths_fwd,
+            ray_transforms,
+            normals,
+        ) = _FullyFusedProjectionPacked2DGS.apply(
+            means,
+            quats,
+            scales,
+            viewmats,
+            Ks,
+            width,
+            height,
+            near_plane,
+            far_plane,
+            radius_clip,
+            sparse_grad,
+        )
+    else:
+        radii, means2d_fwd, depths_fwd, ray_transforms, normals = (
+            _FullyFusedProjection2DGS.apply(
                 means,
                 quats,
                 scales,
@@ -1981,30 +2003,17 @@ def fully_fused_projection_2dgs(
                 Ks,
                 width,
                 height,
+                eps2d,
                 near_plane,
                 far_plane,
                 radius_clip,
-                sparse_grad,
             )
         )
-        means2d, depths = _SurfelCenters2DGS.apply(
-            ray_transforms, radii, means2d, depths
-        )
-        return camera_ids, gaussian_ids, radii, means2d, depths, ray_transforms, normals
-    radii, means2d, depths, ray_transforms, normals = _FullyFusedProjection2DGS.apply(
-        means,
-        quats,
-        scales,
-        viewmats,
-        Ks,
-        width,
-        height,
-        eps2d,
-        near_plane,
-        far_plane,
-        radius_clip,
+    means2d, depths = _Means2dDepthsGradsToRayTransforms.apply(
+        ray_transforms, radii, means2d_fwd, depths_fwd
     )
-    means2d, depths = _SurfelCenters2DGS.apply(ray_transforms, radii, means2d, depths)
+    if packed:
+        return camera_ids, gaussian_ids, radii, means2d, depths, ray_transforms, normals
     return radii, means2d, depths, ray_transforms, normals
 
 
@@ -2026,23 +2035,31 @@ def projected_surfel_radii(
     )
 
 
-class _SurfelCenters2DGS(torch.autograd.Function):
-    """Splat-centre outputs of the 2DGS projection as functions of its ray transforms.
+class _Means2dDepthsGradsToRayTransforms(torch.autograd.Function):
+    """Routes the gradients of the 2DGS `means2d` and `depths` to `ray_transforms`.
 
-    The projection kernels compute `means2d` (centre of the projected footprint) and
-    `depths` (camera z of the splat centre) from the ray transform M, and need them
-    for culling. This function passes those values through and, in backward, turns
-    their gradients into dL/dM, which autograd adds to the gradient that
-    `ray_transforms` receives from its other consumers.
+    `means2d` (centre of the projected footprint) and `depths` (camera z of the
+    splat centre) are functions of the ray transform M. The projection kernels
+    already compute them for culling, so forward returns those values unchanged;
+    backward turns their gradients into dL/dM (`surfel_center_vjp`), which autograd
+    adds to the gradient that `ray_transforms` receives from its other consumers.
+
+    The inputs must satisfy `means2d_fwd == surfel_center(M)` and
+    `depths_fwd == M[..., 2, 2]` (2dgs.cuh) wherever `radii > 0`; otherwise the
+    gradients would be wrong.
     """
 
     @staticmethod
     def forward(
-        ctx, ray_transforms: Tensor, radii: Tensor, means2d: Tensor, depths: Tensor
+        ctx,
+        ray_transforms: Tensor,
+        radii: Tensor,
+        means2d_fwd: Tensor,
+        depths_fwd: Tensor,
     ) -> Tuple[Tensor, Tensor]:
         ctx.save_for_backward(ray_transforms, radii)
         ctx.set_materialize_grads(False)
-        return means2d, depths
+        return means2d_fwd, depths_fwd
 
     @staticmethod
     def backward(ctx, v_means2d: Optional[Tensor], v_depths: Optional[Tensor]):
@@ -2104,7 +2121,7 @@ class _FullyFusedProjection2DGS(torch.autograd.Function):
         ctx.width = width
         ctx.height = height
         ctx.eps2d = eps2d
-        # Differentiable through ray_transforms; see _SurfelCenters2DGS.
+        # Differentiable through ray_transforms; see _Means2dDepthsGradsToRayTransforms.
         ctx.mark_non_differentiable(means2d, depths)
 
         return radii, means2d, depths, ray_transforms, normals
@@ -2246,7 +2263,7 @@ class _FullyFusedProjectionPacked2DGS(torch.autograd.Function):
         ctx.width = width
         ctx.height = height
         ctx.sparse_grad = sparse_grad
-        # Differentiable through ray_transforms; see _SurfelCenters2DGS.
+        # Differentiable through ray_transforms; see _Means2dDepthsGradsToRayTransforms.
         ctx.mark_non_differentiable(means2d, depths)
 
         return camera_ids, gaussian_ids, radii, means2d, depths, ray_transforms, normals

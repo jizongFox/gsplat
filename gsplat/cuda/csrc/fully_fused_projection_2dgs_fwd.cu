@@ -202,8 +202,8 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
     // This is the center of the projected 1-sigma ellipse, not the projection of the
     // splat center (K (R p_k + t) divided by its z); the two agree only when the
     // splat faces the camera.
+    const vec2<T> mean2d = surfel_center(M_u, M_v, M_w);
     const vec3<T> f = (1 / S_22) * dual_conic_diag;
-    const vec2<T> mean2d = vec2<T>(sum(f * M_u * M_w), sum(f * M_v * M_w));
 
     // squared half width: ((a_1 - a_2) / 2)^2 = mean2d.x^2 - a_1 a_2
     //                                         = mean2d.x^2 - S_00 / S_22 (same for y with S_11)
