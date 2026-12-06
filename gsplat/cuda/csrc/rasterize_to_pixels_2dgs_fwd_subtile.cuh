@@ -228,13 +228,7 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
         const uint32_t tile_height,
         const int32_t *__restrict__ tile_offsets,
         const int32_t *__restrict__ flatten_ids,
-        S *__restrict__ render_colors,
-        S *__restrict__ render_alphas,
-        S *__restrict__ render_normals,
-        S *__restrict__ render_distort,
-        S *__restrict__ render_median,
-        int32_t *__restrict__ last_ids,
-        int32_t *__restrict__ median_ids
+        const SurfelOutputs<COLOR_DIM, S> outputs
     ) {
     using namespace subtile_fwd_2dgs;
     auto block = cg::this_thread_block();
@@ -250,17 +244,9 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
     const uint32_t i = tile_row * TILE + subtile_y0(warp_id) + lane / SUB_W;
     const uint32_t j = tile_col * TILE + subtile_x0(warp_id) + lane % SUB_W;
 
-    const int64_t pixels = (int64_t)image_height * image_width;
     tile_offsets += camera_id * tile_height * tile_width;
-    render_colors += camera_id * pixels * COLOR_DIM;
-    render_alphas += camera_id * pixels;
-    render_normals += camera_id * pixels * 3;
-    if (render_distort != nullptr) {
-        render_distort += camera_id * pixels;
-    }
-    render_median += camera_id * pixels;
-    last_ids += camera_id * pixels;
-    median_ids += camera_id * pixels;
+    const SurfelOutputs<COLOR_DIM, S> out =
+        outputs.for_camera(camera_id, (int64_t)image_height * image_width);
     if (backgrounds != nullptr) {
         backgrounds += camera_id * COLOR_DIM;
     }
@@ -278,10 +264,7 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
     // no warp reaches the ballots below with some lanes exited
     if (masks != nullptr && !masks[tile_id]) {
         if (inside) {
-            write_empty_surfel_pixel<COLOR_DIM, S>(
-                pix_id, backgrounds, render_colors, render_alphas, render_normals,
-                render_distort, render_median, last_ids, median_ids
-            );
+            out.write_empty(pix_id, backgrounds);
         }
         return;
     }
@@ -303,14 +286,7 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
 
     const S tile_x0 = (S)(tile_col * TILE);
     const S tile_y0 = (S)(tile_row * TILE);
-    S T = 1.0f;
-    uint32_t cur_idx = 0;
-    S pix_out[COLOR_DIM] = {0.f};
-    S normal_out[3] = {0.f};
-    S distort = 0.f;
-    S accum_vis_depth = 0.f;
-    S median_depth = 0.f;
-    uint32_t median_idx = 0;
+    SurfelPixel<COLOR_DIM, S> pixel;
     for (uint32_t b = 0; b < num_batches; ++b) {
         if (__syncthreads_count(done) >= THREADS) {
             break;
@@ -345,47 +321,26 @@ __global__ void __launch_bounds__(subtile_fwd_2dgs::THREADS)
         for (uint32_t h = 0; (h < n_hits) && !done; ++h) {
             const uint32_t t = hits[warp_id][h];
             // the default kernel's per-pixel step (raster_alpha_2dgs.cuh)
-            S alpha;
+            SurfelAlpha<S> sa;
             if (!surfel_alpha<S>(
                     xy_opacity_batch[t], M_u_batch[t], M_v_batch[t],
-                    M_w_batch[t], px, py, alpha
+                    M_w_batch[t], px, py, sa
                 )) {
                 continue;
             }
-            const S next_T = surfel_next_T(T, alpha);
-            if (next_T <= TRANSMITTANCE_THRESHOLD) { // this pixel is done: exclusive
-                done = true;
+            const int32_t g = id_batch[t];
+            if (!pixel.blend(
+                    sa.alpha, sa.z_hit, colors + g * COLOR_DIM,
+                    normals + g * 3, out.distort != nullptr, batch_start + t
+                )) {
+                done = true; // this pixel is done: exclusive
                 break;
             }
-            const int32_t g = id_batch[t];
-            surfel_blend<COLOR_DIM, S>(
-                alpha, T, colors + g * COLOR_DIM, normals + g * 3, pix_out,
-                normal_out, render_distort != nullptr, distort, accum_vis_depth,
-                median_depth, median_idx, batch_start + t
-            );
-            cur_idx = batch_start + t;
-            T = next_T;
         }
     }
 
     if (inside) {
-        render_alphas[pix_id] = 1.0f - T;
-#pragma unroll
-        for (uint32_t k = 0; k < COLOR_DIM; ++k) {
-            render_colors[pix_id * COLOR_DIM + k] =
-                backgrounds == nullptr ? pix_out[k]
-                                       : __fmaf_rn(T, backgrounds[k], pix_out[k]);
-        }
-#pragma unroll
-        for (uint32_t k = 0; k < 3; ++k) {
-            render_normals[pix_id * 3 + k] = normal_out[k];
-        }
-        last_ids[pix_id] = static_cast<int32_t>(cur_idx);
-        if (render_distort != nullptr) {
-            render_distort[pix_id] = distort;
-        }
-        render_median[pix_id] = median_depth;
-        median_ids[pix_id] = static_cast<int32_t>(median_idx);
+        pixel.write(out, pix_id, backgrounds);
     }
 }
 
@@ -404,13 +359,7 @@ void launch_rasterize_to_pixels_fwd_2dgs_subtile(
     const uint32_t tile_size,
     const torch::Tensor &tile_offsets, // [C, tile_height, tile_width]
     const torch::Tensor &flatten_ids,  // [n_isects]
-    torch::Tensor &renders,
-    torch::Tensor &alphas,
-    torch::Tensor &render_normals,
-    torch::Tensor &render_distort,
-    torch::Tensor &render_median,
-    torch::Tensor &last_ids,
-    torch::Tensor &median_ids,
+    const SurfelOutputs<CDIM, float> &outputs, // the preallocated output planes
     const cudaStream_t stream
 ) {
     TORCH_CHECK(
@@ -440,13 +389,7 @@ void launch_rasterize_to_pixels_fwd_2dgs_subtile(
             tile_height,
             tile_offsets.data_ptr<int32_t>(),
             flatten_ids.data_ptr<int32_t>(),
-            renders.data_ptr<float>(),
-            alphas.data_ptr<float>(),
-            render_normals.data_ptr<float>(),
-            render_distort.data_ptr<float>(),
-            render_median.data_ptr<float>(),
-            last_ids.data_ptr<int32_t>(),
-            median_ids.data_ptr<int32_t>()
+            outputs
         );
 }
 

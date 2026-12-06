@@ -1,9 +1,10 @@
 """2DGS forward with subtile masks (`rasterize_to_pixels_2dgs(forward="subtile")`).
 
 The subtile kernel skips only surfels that cannot reach a warp's 8x4 subtile and
-shares the default kernel's per-pixel step and blending, so all seven outputs
-(colours, alphas, normals, distortion, median depth, last_ids, median_ids) must be
-identical, and the backward gradients equal up to the order of float atomics.
+shares the default kernel's per-pixel step and blending, so all nine outputs
+(colours, alphas, normals, distortion, median depth, last_ids, median_ids, and the
+intersection median and depth) must be identical, and the backward gradients equal
+up to the order of float atomics.
 Masked-out tiles render empty pixels in both kernels.
 """
 
@@ -16,7 +17,17 @@ import torch
 from gsplat._helper import load_test_data
 
 device = torch.device("cuda:0")
-OUTPUTS = ("colors", "alphas", "normals", "distort", "median", "last_ids", "median_ids")
+OUTPUTS = (
+    "colors",
+    "alphas",
+    "normals",
+    "distort",
+    "median",
+    "last_ids",
+    "median_ids",
+    "hit_median",
+    "hit_depth",
+)
 
 
 def _raw(
@@ -268,14 +279,16 @@ def test_2dgs_masked_tiles_render_empty_pixels(forward, channels):
             (C, H, W, 3),
             (C, H, W, 1),
             (C, H, W, 1),
+            (C, H, W, 1),
+            (C, H, W, 1),
         )
-        colors, alphas, normals, distort, median, last_ids, median_ids = _raw_scene(
-            s, forward, masks
-        )
+        out = _raw_scene(s, forward, masks)
+        colors, alphas, normals, distort, median, last_ids, median_ids = out[:7]
+        hit_median, hit_depth = out[7:]
         assert bool(masked.any()) and bool((~masked).any())
         bg = s["backgrounds"][:, None, None, :].expand_as(colors)
         assert torch.equal(colors[masked], bg[masked])
-        for t in (alphas, normals, distort, median):
+        for t in (alphas, normals, distort, median, hit_median, hit_depth):
             assert bool((t[masked] == 0).all())
         assert bool((last_ids[masked] == 0).all()) and bool(
             (median_ids[masked] == 0).all()

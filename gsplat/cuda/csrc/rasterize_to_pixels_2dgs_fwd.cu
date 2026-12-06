@@ -40,16 +40,7 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
     const int32_t *__restrict__ tile_offsets, // [C, tile_height, tile_width]    // Intersection offsets outputs from `isect_offset_encode()`, this is the result of a prefix sum, and
                                                                                  // gives the interval that our gaussians are gonna use.
     const int32_t *__restrict__ flatten_ids,  // [n_isects]                      // The global flatten indices in [C * N] or [nnz] from  `isect_tiles()`.
-    
-    
-    // outputs
-    S *__restrict__ render_colors,  // [C, image_height, image_width, COLOR_DIM]
-    S *__restrict__ render_alphas,  // [C, image_height, image_width, 1]
-    S *__restrict__ render_normals, // [C, image_height, image_width, 3]
-    S *__restrict__ render_distort, // [C, image_height, image_width, 1]  // Stores the per-pixel distortion error proposed in Mip-NeRF 360.
-    S *__restrict__ render_median,  // [C, image_height, image_width, 1]  // Stores the median depth contribution for each pixel "set to the depth of the Gaussian that brings the accumulated opacity over 0.5."
-    int32_t *__restrict__ last_ids, // [C, image_height, image_width]     // Stores the index of the last Gaussian that contributed to each pixel.
-    int32_t *__restrict__ median_ids // [C, image_height, image_width]    // Stores the index of the Gaussian that contributes to the median depth for each pixel (bring over 0.5).
+    const SurfelOutputs<COLOR_DIM, S> outputs // the output planes of all cameras (raster_alpha_2dgs.cuh)
 ) {
     // each thread draws one pixel, but also timeshares caching gaussians in a
     // shared tile
@@ -70,13 +61,8 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
     uint32_t j = block.group_index().z * tile_size + block.thread_index().x;
 
     tile_offsets += camera_id * tile_height * tile_width;  // get the global offset of the tile w.r.t the camera
-    render_colors += camera_id * image_height * image_width * COLOR_DIM;  // get the global offset of the pixel w.r.t the camera
-    render_alphas += camera_id * image_height * image_width;  // get the global offset of the pixel w.r.t the camera
-    last_ids += camera_id * image_height * image_width;  // get the global offset of the pixel w.r.t the camera
-    render_normals += camera_id * image_height * image_width * 3;
-    render_distort += camera_id * image_height * image_width;
-    render_median += camera_id * image_height * image_width;
-    median_ids += camera_id * image_height * image_width;
+    const SurfelOutputs<COLOR_DIM, S> out =
+        outputs.for_camera(camera_id, (int64_t)image_height * image_width);
 
     // get the global offset of the background and mask
     if (backgrounds != nullptr) {
@@ -99,12 +85,11 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
     // when the mask is provided, render the background color and return
     // if this tile is labeled as False: no surfel is blended, so the other
     // outputs take the values of an empty pixel (they are allocated
-    // uninitialized)
-    if (masks != nullptr && inside && !masks[tile_id]) {
-        write_empty_surfel_pixel<COLOR_DIM, S>(
-            pix_id, backgrounds, render_colors, render_alphas, render_normals,
-            render_distort, render_median, last_ids, median_ids
-        );
+    // uninitialized); the whole block leaves together
+    if (masks != nullptr && !masks[tile_id]) {
+        if (inside) {
+            out.write_empty(pix_id, backgrounds);
+        }
         return;
     }
 
@@ -146,42 +131,20 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
     vec3<S> *M_v_batch = reinterpret_cast<vec3<float> *>(&M_u_batch[block_size]); // [block_size]
     vec3<S> *M_w_batch = reinterpret_cast<vec3<float> *>(&M_v_batch[block_size]); // [block_size]
 
-    // current visibility left to render
-    // transmittance is gonna be used in the backward pass which requires a high
-    // numerical precision so we use double for it. However double make bwd 1.5x
-    // slower so we stick with float for now.
-    // The coefficient for volumetric rendering for our responsible pixel.
-    S T = 1.0f;
-    // index of most recent gaussian to write to this thread's pixel
-    uint32_t cur_idx = 0;
-
     // collect and process batches of gaussians
     // each thread loads one gaussian at a time before rasterizing its
     // designated pixel
     uint32_t tr = block.thread_rank();  
 
-    // Per-pixel distortion error proposed in Mip-NeRF 360.
-    // Implemented reference:
-    // https://github.com/nerfstudio-project/nerfacc/blob/master/nerfacc/losses.py#L7
-    S distort = 0.f;
-    S accum_vis_depth = 0.f; // accumulate vis * depth
-
-    // keep track of median depth contribution
-    S median_depth = 0.f;
-    uint32_t median_idx = 0.f;
-
     /**
      * ==============================
      * Per-pixel rendering: (2DGS Differntiable Rasterizer Forward Pass)
-     * This section is responsible for rendering a single pixel.
-     * It processes batches of gaussians and accumulates the pixel color and normal.
+     * This section is responsible for rendering a single pixel: the
+     * transmittance, colours, normal, distortion (Mip-NeRF 360, as nerfacc)
+     * and median depth of SurfelPixel (raster_alpha_2dgs.cuh).
      * ==============================
      */
-
-    // TODO (WZ): merge pix_out and normal_out to
-    //  S pix_out[COLOR_DIM + 3] = {0.f}
-    S pix_out[COLOR_DIM] = {0.f};
-    S normal_out[3] = {0.f};
+    SurfelPixel<COLOR_DIM, S> pixel;
     for (uint32_t b = 0; b < num_batches; ++b) {
         // resync all threads before beginning next batch
         // end early if entire tile is done
@@ -269,64 +232,36 @@ __global__ void rasterize_to_pixels_fwd_2dgs_kernel(
 
             // the per-pixel weight and alpha (raster_alpha_2dgs.cuh): smaller of
             // the ray-splat intersection and the screen-space low-pass
-            S alpha;
+            SurfelAlpha<S> sa;
             if (!surfel_alpha<S>(
                     xy_opacity_batch[t], M_u_batch[t], M_v_batch[t],
-                    M_w_batch[t], px, py, alpha
+                    M_w_batch[t], px, py, sa
                 )) {
                 continue;
             }
-
-            const S next_T = surfel_next_T(T, alpha);
-            if (next_T <= TRANSMITTANCE_THRESHOLD) { // this pixel is done: exclusive
-                done = true;
-                break;
-            }
-
             // volumetric rendering: colours, normals, distortion, median depth
             const int32_t g = id_batch[t];
-            surfel_blend<COLOR_DIM, S>(
-                alpha, T, colors + g * COLOR_DIM, normals + g * 3, pix_out,
-                normal_out, render_distort != nullptr, distort, accum_vis_depth,
-                median_depth, median_idx, batch_start + t
-            );
-            cur_idx = batch_start + t;
-
-            T = next_T;
+            if (!pixel.blend(
+                    sa.alpha, sa.z_hit, colors + g * COLOR_DIM,
+                    normals + g * 3, out.distort != nullptr, batch_start + t
+                )) {
+                done = true; // this pixel is done: exclusive
+                break;
+            }
         }
     }
     if (inside) {
-        // Here T is the transmittance AFTER the last gaussian in this pixel.
-        // We (should) store double precision as T would be used in backward
-        // pass and it can be very small and causing large diff in gradients
-        // with float32. However, double precision makes the backward pass 1.5x
-        // slower so we stick with float for now.
-        render_alphas[pix_id] = 1.0f - T;
-        GSPLAT_PRAGMA_UNROLL
-        for (uint32_t k = 0; k < COLOR_DIM; ++k) {
-            render_colors[pix_id * COLOR_DIM + k] =
-                backgrounds == nullptr ? pix_out[k]
-                                       : __fmaf_rn(T, backgrounds[k], pix_out[k]);
-        }
-        GSPLAT_PRAGMA_UNROLL
-        for (uint32_t k = 0; k < 3; ++k) {
-            render_normals[pix_id * 3 + k] = normal_out[k];
-        }
-        // index in bin of last gaussian in this pixel
-        last_ids[pix_id] = static_cast<int32_t>(cur_idx);
-
-        if (render_distort != nullptr) {
-            render_distort[pix_id] = distort;
-        }
-
-        render_median[pix_id] = median_depth;
-        // index in bin of gaussian that contributes to median depth
-        median_ids[pix_id] = static_cast<int32_t>(median_idx);
+        // T is the transmittance behind the last gaussian in this pixel, in
+        // float: the backward recovers each surfel's T from it, and double
+        // would make the backward 1.5x slower.
+        pixel.write(out, pix_id, backgrounds);
     }
 }
 
 template <uint32_t CDIM>
 std::tuple<
+    torch::Tensor,
+    torch::Tensor,
     torch::Tensor,
     torch::Tensor,
     torch::Tensor,
@@ -408,6 +343,25 @@ call_kernel_with_dim(
         {C, image_height, image_width, 1},
         means2d.options().dtype(torch::kFloat32)
     );
+    torch::Tensor render_hit_median = torch::empty(
+        {C, image_height, image_width, 1},
+        means2d.options().dtype(torch::kFloat32)
+    );
+    torch::Tensor render_hit_depth = torch::empty(
+        {C, image_height, image_width, 1},
+        means2d.options().dtype(torch::kFloat32)
+    );
+    const SurfelOutputs<CDIM, float> outputs = {
+        renders.data_ptr<float>(),
+        alphas.data_ptr<float>(),
+        render_normals.data_ptr<float>(),
+        render_distort.data_ptr<float>(),
+        render_median.data_ptr<float>(),
+        last_ids.data_ptr<int32_t>(),
+        median_ids.data_ptr<int32_t>(),
+        render_hit_median.data_ptr<float>(),
+        render_hit_depth.data_ptr<float>(),
+    };
 
     at::cuda::CUDAStream stream = at::cuda::getCurrentCUDAStream();
     if (subtile) {
@@ -424,13 +378,7 @@ call_kernel_with_dim(
             tile_size,
             tile_offsets,
             flatten_ids,
-            renders,
-            alphas,
-            render_normals,
-            render_distort,
-            render_median,
-            last_ids,
-            median_ids,
+            outputs,
             stream
         );
         return std::make_tuple(
@@ -440,7 +388,9 @@ call_kernel_with_dim(
             render_distort,
             render_median,
             last_ids,
-            median_ids
+            median_ids,
+            render_hit_median,
+            render_hit_depth
         );
     }
     const uint32_t shared_mem =
@@ -483,13 +433,7 @@ call_kernel_with_dim(
             tile_height,
             tile_offsets.data_ptr<int32_t>(),
             flatten_ids.data_ptr<int32_t>(),
-            renders.data_ptr<float>(),
-            alphas.data_ptr<float>(),
-            render_normals.data_ptr<float>(),
-            render_distort.data_ptr<float>(),
-            render_median.data_ptr<float>(),
-            last_ids.data_ptr<int32_t>(),
-            median_ids.data_ptr<int32_t>()
+            outputs
         );
 
     return std::make_tuple(
@@ -499,11 +443,15 @@ call_kernel_with_dim(
         render_distort,
         render_median,
         last_ids,
-        median_ids
+        median_ids,
+        render_hit_median,
+        render_hit_depth
     );
 }
 
 std::tuple<
+    torch::Tensor,
+    torch::Tensor,
     torch::Tensor,
     torch::Tensor,
     torch::Tensor,

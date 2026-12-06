@@ -2,6 +2,7 @@
 #include "helpers.cuh"
 #include "types.cuh"
 #include "2dgs.cuh"
+#include "raster_alpha_2dgs.cuh"
 #include <cooperative_groups.h>
 #include <cub/cub.cuh>
 #include <cuda_runtime.h>
@@ -51,6 +52,8 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     const S *__restrict__ v_render_normals, // [C, image_height, image_width, 3]  // camera space normals
     const S *__restrict__ v_render_distort, // [C, image_height, image_width, 1]  // mip-nerf 360 distorts
     const S *__restrict__ v_render_median,  // [C, image_height, image_width, 1]  // the median depth
+    const S *__restrict__ v_render_hit_median, // [C, image_height, image_width, 1]
+    const S *__restrict__ v_render_hit_depth,  // [C, image_height, image_width, 1]
 
     // grad inputs
     vec2<S> *__restrict__ v_means2d_abs, // [C, N, 2] or [nnz, 2]
@@ -83,6 +86,8 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     v_render_alphas += camera_id * image_height * image_width;
     v_render_normals += camera_id * image_height * image_width * 3;
     v_render_median += camera_id * image_height * image_width;
+    v_render_hit_median += camera_id * image_height * image_width;
+    v_render_hit_depth += camera_id * image_height * image_width;
 
 
     if (backgrounds != nullptr) {
@@ -150,6 +155,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     // Their contribution also changes with the current surfel's alpha.
     S buffer[COLOR_DIM] = {0.f};
     S buffer_normals[3] = {0.f};
+    S buffer_hit_depth = 0.f;
 
     // Last contributing entry in flatten_ids, which bounds the replay.
     const int32_t bin_final = inside ? last_ids[pix_id] : 0;
@@ -187,8 +193,11 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     S accum_d_buffer, accum_w_buffer, distort_buffer;
     if (v_render_distort != nullptr) {
         v_distort = v_render_distort[pix_id];
-        // last channel of render_colors is accumulated depth
+        // Distortion uses the blended depths, excluding the background.
         accum_d_buffer = render_colors[pix_id * COLOR_DIM + COLOR_DIM - 1];
+        if (backgrounds != nullptr) {
+            accum_d_buffer -= T_final * backgrounds[COLOR_DIM - 1];
+        }
         accum_d = accum_d_buffer;
         accum_w_buffer = render_alphas[pix_id];
         accum_w = accum_w_buffer;
@@ -197,6 +206,9 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
 
     // median depth gradients
     S v_median = v_render_median[pix_id];
+    // gradients of the intersection median and depth
+    const S v_hit_median = v_render_hit_median[pix_id];
+    const S v_hit_depth = v_render_hit_depth[pix_id];
 
     // collect and process batches of gaussians
     // each thread loads one gaussian at a time before rasterizing
@@ -280,65 +292,21 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
 
             /**
              * ==================================================
-             * Forward pass variables
+             * Run through the forward pass, but only for the t-th primitive:
+             * the forward's accept rule (surfel_alpha), so that the replay
+             * accepts the surfels the forward blended
              * ==================================================
              */
-            S alpha;    // for the currently processed gaussian, per pixel
-            S opac;     // opacity of the currently processed gaussian, per pixel
-            S vis;      // visibility of the currently processed gaussian (the pure gaussian weight, not multiplied by opacity), per pixel
-            S gauss_weight_3d;    // 3D gaussian weight (using the proper intersection of UV space), per pixel
-            S gauss_weight_2d;    // 2D gaussian weight (using the projected 2D mean), per pixel    
-            S gauss_weight;        // minimum of 3D and 2D gaussian weights, per pixel
-
-            vec2<S> s;      // normalized point of intersection on the uv, per pixel
-            vec2<S> d;      // screen-space offset from the pixel to means2d
-            vec3<S> h_u;    // homogeneous plane parameter for us, per pixel
-            vec3<S> h_v;    // homogeneous plane parameter for vs, per pixel
-            vec3<S> ray_cross;    // ray cross product, the ray of plane intersection, per pixel
-            vec3<S> M_w;    // row M_w of the ray transform (gives depth z), per pixel
-            
-            /**
-             * ==================================================
-             * Run through the forward pass, but only for the t-th primitive
-             * ==================================================
-             */
+            SurfelAlpha<S> sa; // this surfel at this pixel
+            S opac;            // its opacity
+            vec3<S> M_w;       // row M_w of its ray transform (gives depth z)
             if (valid) {
-                vec3<S> xy_opac = xy_opacity_batch[t];
-
+                const vec3<S> xy_opac = xy_opacity_batch[t];
                 opac = xy_opac.z;
-
-                const vec3<S> M_u = M_u_batch[t];
-                const vec3<S> M_v = M_v_batch[t];
-                
                 M_w = M_w_batch[t];
-
-                h_u = px * M_w - M_u;
-                h_v = py * M_w - M_v;
-
-                ray_cross = glm::cross(h_u, h_v);
-
-                // no ray_crossion
-                if (ray_cross.z == 0.0)
-                    valid = false;
-                s = {ray_cross.x / ray_cross.z, ray_cross.y / ray_cross.z};
-
-                // GAUSSIAN KERNEL EVALUATION
-                gauss_weight_3d = s.x * s.x + s.y * s.y;
-                d = {xy_opac.x - px, xy_opac.y - py};
-
-                // 2D gaussian weight using the projected 2D mean
-                gauss_weight_2d = FILTER_INV_SQUARE * (d.x * d.x + d.y * d.y);
-                gauss_weight = min(gauss_weight_3d, gauss_weight_2d);
-
-                // visibility and alpha
-                const S sigma = 0.5f * gauss_weight;
-                vis = __expf(-sigma);
-                alpha = min(0.999f, opac * vis);  // clipped alpha
-
-                // gaussian throw out
-                if (sigma < 0.f || alpha < 1.f / 255.f) {
-                    valid = false;
-                }
+                valid = surfel_alpha<S>(
+                    xy_opac, M_u_batch[t], M_v_batch[t], M_w, px, py, sa
+                );
             }
 
             // if all threads are inactive in this warp, skip this loop
@@ -373,6 +341,9 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
             // opacity gradients
             S v_opacity_local = 0.f;
 
+            // gradient of the sample's z_hit
+            S v_z_hit = 0.f;
+
             // initialize everything to 0, only set if the lane is valid
             /**
              * ==================================================
@@ -381,11 +352,11 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
              */
             if (valid) {
 
-                // gradient contribution from median depth
+                // the median surfel: its centre depth (the last colour
+                // channel) and its z_hit
                 if (batch_end - t == median_idx) {
-                    // v_median is a special gradient input from forward pass
-                    // not yet clear what this is for
                     v_rgb_local[COLOR_DIM - 1] += v_median;
+                    v_z_hit += v_hit_median;
                 }
 
                 /**
@@ -394,14 +365,14 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
 
                 // Undo this surfel's attenuation to recover its prefix T.
                 // potential numerical stability issue if alpha -> 1
-                S ra = 1.0f / (1.0f - alpha);
+                S ra = 1.0f / (1.0f - sa.alpha);
                 T *= ra;
 
                 // update v_rgb for this gaussian
                 // because the weight is computed as: c_i (a_i G_i) * T : T = prod{1, i-1}(1 - a_j G_j)
                 // we have d(img)/d(c_i) = (a_i G_i) * T
                 // where alpha_i is a_i * G_i
-                const S fac = alpha * T;
+                const S fac = sa.alpha * T;
                 GSPLAT_PRAGMA_UNROLL
                 for (uint32_t k = 0; k < COLOR_DIM; ++k) {
                     v_rgb_local[k] += fac * v_render_c[k];
@@ -413,6 +384,10 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                 for (uint32_t k = 0; k < COLOR_DIM; ++k) {
                     v_alpha += (rgbs_batch[t * COLOR_DIM + k] * T - buffer[k] * ra) * v_render_c[k];
                 }
+                // the hit-depth sum, blended like a colour channel without
+                // background
+                v_z_hit += fac * v_hit_depth;
+                v_alpha += (sa.z_hit * T - buffer_hit_depth * ra) * v_hit_depth;
 
                 /*
                 * d(normal_out) / d(normal_i) and d(normal_out) / d(alpha)
@@ -469,45 +444,24 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                  * 2DGS backward pass: compute gradients of d_out / d_G_i and d_G_i w.r.t geometry parameters
                  * ==================================================
                  */
-                if (opac * vis <= 0.999f) {
-                    S v_depth = 0.f;
+                // gradient of the intersection s = (u, v), through alpha here
+                // and through z_hit below
+                vec2<S> v_s = {0.f, 0.f};
+                if (opac * sa.gauss <= MAX_ALPHA) {
                     // d(a_i * G_i) / d(G_i) = a_i
                     const S v_G = opac * v_alpha;
 
                     // case 1: in the forward pass, the proper ray-primitive intersection is used
-                    if (gauss_weight_3d <= gauss_weight_2d) {
+                    if (sa.alpha_from_hit) {
 
                         // derivative of G_i w.r.t. ray-primitive intersection uv coordinates
-                        const vec2<S> v_s = {
-                            v_G * -vis * s.x + v_depth * M_w.x,
-                            v_G * -vis * s.y + v_depth * M_w.y
-                        };
-
-                        // backward through the projective transform
-                        // @see rasterize_to_pixels_2dgs_fwd.cu to understand what is going on here
-                        const vec3<S> v_z_M_w = {s.x, s.y, 1.0};
-                        const S v_sx_pz = v_s.x / ray_cross.z;
-                        const S v_sy_pz = v_s.y / ray_cross.z;
-                        const vec3<S> v_ray_cross = {
-                            v_sx_pz, v_sy_pz, -(v_sx_pz * s.x + v_sy_pz * s.y)
-                        };
-                        const vec3<S> v_h_u = glm::cross(h_v, v_ray_cross);
-                        const vec3<S> v_h_v = glm::cross(v_ray_cross, h_u);
-
-                        // derivative of ray-primitive intersection uv coordinates w.r.t. transformation (geometry) coefficients
-                        v_M_u_local = {-v_h_u.x, -v_h_u.y, -v_h_u.z};
-                        v_M_v_local = {-v_h_v.x, -v_h_v.y, -v_h_v.z};
-                        v_M_w_local = {
-                            px * v_h_u.x + py * v_h_v.x + v_depth * v_z_M_w.x,
-                            px * v_h_u.y + py * v_h_v.y + v_depth * v_z_M_w.y,
-                            px * v_h_u.z + py * v_h_v.z + v_depth * v_z_M_w.z
-                        };
+                        v_s = {v_G * -sa.gauss * sa.s.x, v_G * -sa.gauss * sa.s.y};
 
                     // case 2: in the forward pass, the 2D gaussian projected gaussian weight is used
                     } else {
                         // computing the derivative of G_i w.r.t. 2d projected gaussian parameters (trivial)
-                        const S v_G_ddelx = -vis * FILTER_INV_SQUARE * d.x;
-                        const S v_G_ddely = -vis * FILTER_INV_SQUARE * d.y;
+                        const S v_G_ddelx = -sa.gauss * FILTER_INV_SQUARE * sa.d.x;
+                        const S v_G_ddely = -sa.gauss * FILTER_INV_SQUARE * sa.d.y;
                         v_xy_local = {v_G * v_G_ddelx, v_G * v_G_ddely};
                         if (v_means2d_abs != nullptr) {
                             v_xy_abs_local = {
@@ -515,7 +469,34 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                             };
                         }
                     }
-                    v_opacity_local = vis * v_alpha;
+                    v_opacity_local = sa.gauss * v_alpha;
+                }
+
+                // z_hit depends on s and M_w, whether or not alpha was clamped
+                surfel_hit_depth_vjp<S>(
+                    sa.s, M_w, sa.alpha_from_hit, v_z_hit, v_s, v_M_w_local
+                );
+
+                // backward through the projective transform from s to the ray
+                // transform (v_s is zero where the low-pass set alpha)
+                // @see rasterize_to_pixels_2dgs_fwd.cu to understand what is going on here
+                if (sa.alpha_from_hit) {
+                    const S v_sx_pz = v_s.x / sa.ray_cross.z;
+                    const S v_sy_pz = v_s.y / sa.ray_cross.z;
+                    const vec3<S> v_ray_cross = {
+                        v_sx_pz, v_sy_pz, -(v_sx_pz * sa.s.x + v_sy_pz * sa.s.y)
+                    };
+                    const vec3<S> v_h_u = glm::cross(sa.h_v, v_ray_cross);
+                    const vec3<S> v_h_v = glm::cross(v_ray_cross, sa.h_u);
+
+                    // derivative of ray-primitive intersection uv coordinates w.r.t. transformation (geometry) coefficients
+                    v_M_u_local -= v_h_u;
+                    v_M_v_local -= v_h_v;
+                    v_M_w_local += vec3<S>(
+                        px * v_h_u.x + py * v_h_v.x,
+                        px * v_h_u.y + py * v_h_v.y,
+                        px * v_h_u.z + py * v_h_v.z
+                    );
                 }
 
                 /**
@@ -533,6 +514,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                 for (uint32_t k = 0; k < 3; ++k) {
                     buffer_normals[k] += normals_batch[t * 3 + k] * fac;
                 }
+                buffer_hit_depth += sa.z_hit * fac;
             }
 
             /**
@@ -634,6 +616,8 @@ call_kernel_with_dim(
     const torch::Tensor &v_render_normals, // [C, image_height, image_width, 3]
     const torch::Tensor &v_render_distort, // [C, image_height, image_width, 1]
     const torch::Tensor &v_render_median,  // [C, image_height, image_width, 1]
+    const torch::Tensor &v_render_hit_median, // [C, image_height, image_width, 1]
+    const torch::Tensor &v_render_hit_depth,  // [C, image_height, image_width, 1]
     // options
     bool absgrad
 ) {
@@ -655,6 +639,8 @@ call_kernel_with_dim(
     GSPLAT_CHECK_INPUT(v_render_normals);
     GSPLAT_CHECK_INPUT(v_render_distort);
     GSPLAT_CHECK_INPUT(v_render_median);
+    GSPLAT_CHECK_INPUT(v_render_hit_median);
+    GSPLAT_CHECK_INPUT(v_render_hit_depth);
     if (backgrounds.has_value()) {
         GSPLAT_CHECK_INPUT(backgrounds.value());
     }
@@ -735,6 +721,8 @@ call_kernel_with_dim(
                 v_render_normals.data_ptr<float>(),
                 v_render_distort.data_ptr<float>(),
                 v_render_median.data_ptr<float>(),
+                v_render_hit_median.data_ptr<float>(),
+                v_render_hit_depth.data_ptr<float>(),
                 absgrad ? reinterpret_cast<vec2<float> *>(
                               v_means2d_abs.data_ptr<float>()
                           )
@@ -806,6 +794,8 @@ rasterize_to_pixels_bwd_2dgs_tensor(
     const torch::Tensor &v_render_normals, // [C, image_height, image_width, 3]
     const torch::Tensor &v_render_distort, // [C, image_height, image_width, 1]
     const torch::Tensor &v_render_median,  // [C, image_height, image_width, 1]
+    const torch::Tensor &v_render_hit_median, // [C, image_height, image_width, 1]
+    const torch::Tensor &v_render_hit_depth,  // [C, image_height, image_width, 1]
     // options
     bool absgrad
 ) {
@@ -837,6 +827,8 @@ rasterize_to_pixels_bwd_2dgs_tensor(
             v_render_normals,                                                  \
             v_render_distort,                                                  \
             v_render_median,                                                   \
+            v_render_hit_median,                                               \
+            v_render_hit_depth,                                                \
             absgrad                                                            \
         );
 
