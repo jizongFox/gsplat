@@ -2371,6 +2371,7 @@ def rasterize_to_pixels_2dgs(
         means2d: Projected Gaussian means. [C, N, 2] if packed is False, [nnz, 2] if packed is True.
         ray_transforms: row-major ray transforms [K R s_u t_u | K R s_v t_v | K (R p_k + t)], mapping splat (u, v, 1) to pixel (x * z, y * z, z). [C, N, 3, 3] if packed is False, [nnz, 3, 3] if packed is True.
         colors: Gaussian colors or ND features. [C, N, channels] if packed is False, [nnz, channels] if packed is True. Up to 64 channels are supported; other positive counts are zero-padded to the next compiled size.
+            The last channel is taken as each surfel's depth for the distortion and the median depth (`rasterization_2dgs` appends the depth there in its depth render modes); without a depth channel, those two outputs are computed from the last feature.
         opacities: Gaussian opacities that support per-view values. [C, N] if packed is False, [nnz] if packed is True.
         normals: The normals in camera space. [C, N, 3] if packed is False, [nnz, 3] if packed is True.
         densify: Gradient carrier with the same shape as `means2d`. The backward
@@ -2394,8 +2395,8 @@ def rasterize_to_pixels_2dgs(
         - **Rendered colors**.      [C, image_height, image_width, channels]
         - **Rendered alphas**.      [C, image_height, image_width, 1]
         - **Rendered normals**.     [C, image_height, image_width, 3]
-        - **Rendered distortion**.  [C, image_height, image_width, 1]
-        - **Rendered median depth**.[C, image_height, image_width, 1]
+        - **Rendered distortion** of the last channel of `colors`. [C, image_height, image_width, 1]
+        - **Rendered median depth**: the last channel of `colors` of the surfel that brings the accumulated opacity over 0.5. [C, image_height, image_width, 1]
 
 
     """

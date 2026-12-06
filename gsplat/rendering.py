@@ -196,9 +196,8 @@ def rasterization(
             "antialiased". Default is "classic".
         channel_chunk: The number of channels to render in one go. Default is 32.
             If the required rendering channels are larger than this value, the rendering
-            will be done looply in chunks. The total output still must not exceed 64
-            channels.
-            The rasterizer supports at most 64 total color/depth channels.
+            will be done looply in chunks. The total output, including a rendered depth
+            channel, must not exceed 64 channels.
         distributed: Whether to use distributed rendering. Default is False. If True,
             The input Gaussians are expected to be a subset of scene in each rank, and
             the function will collaboratively render the images for all ranks.
@@ -1073,7 +1072,9 @@ def rasterization_2dgs(
     depth_mode: Literal["expected", "median"] = "expected",
     normals_coordinate: Literal["world", "camera"] = "world",
     rasterize_forward: Literal["pixel", "subtile"] = "pixel",
-) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Dict]:
+) -> Tuple[
+    Tensor, Tensor, Tensor, Optional[Tensor], Optional[Tensor], Optional[Tensor], Dict
+]:
     """Rasterize a set of 2D Gaussians (N) to a batch of image planes (C).
 
     This function supports a handful of features, similar to the :func:`rasterization` function.
@@ -1091,6 +1092,8 @@ def rasterization_2dgs(
         scales: The scales of the Gaussians. [N, 3]
         opacities: The opacities of the Gaussians. [N]
         colors: The colors of the Gaussians. [(C,) N, D] or [(C,) N, K, 3] for SH coefficients.
+            At most 64 rendered channels, including the depth channel that "RGB+D"
+            and "RGB+ED" append.
         viewmats: The world-to-cam transformation of the cameras. [C, 4, 4]
         Ks: The camera intrinsics. [C, 3, 3]
         width: The width of the image.
