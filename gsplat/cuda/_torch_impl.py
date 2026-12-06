@@ -7,6 +7,9 @@ from jaxtyping import Float
 from torch import Tensor
 from typing_extensions import Literal, assert_never
 
+# MAX_ALPHA of gsplat/cuda/include/raster_alpha.cuh
+MAX_ALPHA = 0.999
+
 
 def _quat_to_rotmat(quats: Tensor) -> Tensor:
     """Convert quaternion to rotation matrix."""
@@ -512,7 +515,7 @@ def accumulate(
         + c[:, 1] * deltas[:, 0] * deltas[:, 1]
     )  # [M]
     alphas = torch.clamp_max(
-        opacities[camera_ids, gaussian_ids] * torch.exp(-sigmas), 0.999
+        opacities[camera_ids, gaussian_ids] * torch.exp(-sigmas), MAX_ALPHA
     )
 
     indices = camera_ids * image_height * image_width + pixel_ids

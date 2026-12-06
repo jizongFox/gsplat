@@ -9,7 +9,8 @@ namespace gsplat {
 
 // Per-pixel alpha of the 2DGS pixel rasterizer, shared by the forward kernels in
 // rasterize_to_pixels_2dgs_fwd.cu (default and subtile), with the thresholds of
-// raster_alpha.cuh. The backward in rasterize_to_pixels_2dgs_bwd.cu repeats it.
+// raster_alpha.cuh. rasterize_to_pixels_2dgs_bwd.cu and
+// rasterize_to_indices_in_range_2dgs.cu repeat it and must change with it.
 //
 // The weight is the smaller of the ray-splat intersection |s|^2 in the splat's
 // (u, v) frame (M_u, M_v, M_w: rows of the ray transform) and the screen-space
