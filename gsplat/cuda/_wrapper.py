@@ -29,9 +29,9 @@ def _raster_supported_channels() -> Tuple[int, ...]:
 def _pad_raster_channels(
     colors: Tensor,
     backgrounds: Optional[Tensor],
-    *,
-    pad_at_front: bool,
 ) -> Tuple[Tensor, Optional[Tensor], int]:
+    # Zero channels go in front: the 2DGS rasterizer reads the last channel as
+    # the depth, and the 3DGS one blends every channel alike.
     channels = colors.shape[-1]
     supported_channels = _raster_supported_channels()
     if channels == 0 or channels > supported_channels[-1]:
@@ -47,10 +47,7 @@ def _pad_raster_channels(
     color_padding = torch.zeros(
         padding_shape, device=colors.device, dtype=colors.dtype
     )
-    if pad_at_front:
-        colors = torch.cat((color_padding, colors), dim=-1)
-    else:
-        colors = torch.cat((colors, color_padding), dim=-1)
+    colors = torch.cat((color_padding, colors), dim=-1)
 
     if backgrounds is not None:
         background_padding = torch.zeros(
@@ -58,10 +55,7 @@ def _pad_raster_channels(
             device=backgrounds.device,
             dtype=backgrounds.dtype,
         )
-        if pad_at_front:
-            backgrounds = torch.cat((background_padding, backgrounds), dim=-1)
-        else:
-            backgrounds = torch.cat((backgrounds, background_padding), dim=-1)
+        backgrounds = torch.cat((background_padding, backgrounds), dim=-1)
 
     return colors, backgrounds, padded_channels
 
@@ -645,9 +639,7 @@ def rasterize_to_pixels(
         assert masks.shape == isect_offsets.shape, masks.shape
         masks = masks.contiguous()
 
-    colors, backgrounds, padded_channels = _pad_raster_channels(
-        colors, backgrounds, pad_at_front=False
-    )
+    colors, backgrounds, padded_channels = _pad_raster_channels(colors, backgrounds)
 
     tile_height, tile_width = isect_offsets.shape[1:3]
     assert tile_height * tile_size >= image_height, (
@@ -675,7 +667,7 @@ def rasterize_to_pixels(
     )
 
     if padded_channels > 0:
-        render_colors = render_colors[..., :-padded_channels]
+        render_colors = render_colors[..., padded_channels:]
     return render_colors, render_alphas
 
 
@@ -2420,9 +2412,7 @@ def rasterize_to_pixels_2dgs(
         # assert backgrounds.shape == (C, colors.shape[-1]), backgrounds.shape
         backgrounds = backgrounds.contiguous()
 
-    colors, backgrounds, padded_channels = _pad_raster_channels(
-        colors, backgrounds, pad_at_front=True
-    )
+    colors, backgrounds, padded_channels = _pad_raster_channels(colors, backgrounds)
     tile_height, tile_width = isect_offsets.shape[1:3]
     assert tile_height * tile_size >= image_height, (
         f"Assert Failed: {tile_height} * {tile_size} >= {image_height}"
@@ -2457,7 +2447,6 @@ def rasterize_to_pixels_2dgs(
     )
 
     if padded_channels > 0:
-        # the padding is in front (the last channel stays the depth)
         render_colors = render_colors[..., padded_channels:]
 
     return render_colors, render_alphas, render_normals, render_distort, render_median

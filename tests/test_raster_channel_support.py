@@ -20,23 +20,17 @@ def test_python_padding_uses_the_compiled_channel_sizes():
         colors = torch.arange(channels, device=device).reshape(1, 1, channels)
         backgrounds = torch.arange(channels, device=device).reshape(1, channels)
 
-        for pad_at_front in (False, True):
-            padded_colors, padded_backgrounds, actual_pad = _pad_raster_channels(
-                colors, backgrounds, pad_at_front=pad_at_front
-            )
-            assert actual_pad == pad
-            assert padded_colors.shape[-1] == padded_channels
-            assert padded_backgrounds.shape[-1] == padded_channels
-            if pad_at_front:
-                assert torch.equal(padded_colors[..., pad:], colors)
-                assert torch.equal(padded_backgrounds[..., pad:], backgrounds)
-                assert torch.count_nonzero(padded_colors[..., :pad]) == 0
-                assert torch.count_nonzero(padded_backgrounds[..., :pad]) == 0
-            else:
-                assert torch.equal(padded_colors[..., :channels], colors)
-                assert torch.equal(padded_backgrounds[..., :channels], backgrounds)
-                assert torch.count_nonzero(padded_colors[..., channels:]) == 0
-                assert torch.count_nonzero(padded_backgrounds[..., channels:]) == 0
+        padded_colors, padded_backgrounds, actual_pad = _pad_raster_channels(
+            colors, backgrounds
+        )
+        assert actual_pad == pad
+        assert padded_colors.shape[-1] == padded_channels
+        assert padded_backgrounds.shape[-1] == padded_channels
+        # zeros in front: the last channel stays the last
+        assert torch.equal(padded_colors[..., pad:], colors)
+        assert torch.equal(padded_backgrounds[..., pad:], backgrounds)
+        assert torch.count_nonzero(padded_colors[..., :pad]) == 0
+        assert torch.count_nonzero(padded_backgrounds[..., :pad]) == 0
 
 
 def _three_splats_3dgs(colors, backgrounds):
