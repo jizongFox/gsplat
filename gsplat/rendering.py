@@ -14,7 +14,7 @@ from .cuda._wrapper import (
     isect_tiles,
     rasterize_to_pixels,
     rasterize_to_pixels_2dgs,
-    _raster_supported_channels,
+    _check_raster_channels,
     spherical_harmonics,
 )
 from .distributed import (
@@ -520,12 +520,7 @@ def rasterization(
     else:  # RGB
         pass
 
-    max_channels = _raster_supported_channels()[-1]
-    if colors.shape[-1] > max_channels:
-        raise ValueError(
-            f"Unsupported number of color channels: {colors.shape[-1]} "
-            f"(maximum is {max_channels})"
-        )
+    _check_raster_channels(colors.shape[-1])
 
     # Identify intersecting tiles
     tile_width = math.ceil(width / float(tile_size))

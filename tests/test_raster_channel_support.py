@@ -20,15 +20,15 @@ def test_python_padding_uses_the_compiled_channel_sizes():
         colors = torch.arange(channels, device=device).reshape(1, 1, channels)
         backgrounds = torch.arange(channels, device=device).reshape(1, channels)
 
-        padded_colors, padded_backgrounds, actual_pad = _pad_raster_channels(
+        padded_colors, padded_backgrounds, keep = _pad_raster_channels(
             colors, backgrounds
         )
-        assert actual_pad == pad
         assert padded_colors.shape[-1] == padded_channels
         assert padded_backgrounds.shape[-1] == padded_channels
-        # zeros in front: the last channel stays the last
-        assert torch.equal(padded_colors[..., pad:], colors)
-        assert torch.equal(padded_backgrounds[..., pad:], backgrounds)
+        # zeros in front: the last channel stays the last, and keep drops them
+        assert keep == slice(pad, None)
+        assert torch.equal(padded_colors[..., keep], colors)
+        assert torch.equal(padded_backgrounds[..., keep], backgrounds)
         assert torch.count_nonzero(padded_colors[..., :pad]) == 0
         assert torch.count_nonzero(padded_backgrounds[..., :pad]) == 0
 
