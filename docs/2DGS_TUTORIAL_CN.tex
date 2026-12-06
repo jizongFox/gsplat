@@ -88,7 +88,7 @@ tile、每个像素的权重怎样计算、梯度怎样传回去。每个公式�
 \path{gsplat/cuda/csrc/fully_fused_projection_2dgs_fwd.cu} & 投影前向（非 packed）：射线变换、\code{means2d}、\code{radii}、\code{depths}、法向 \\
 \path{gsplat/cuda/csrc/fully_fused_projection_packed_2dgs_fwd.cu} & 投影前向（packed） \\
 \path{gsplat/cuda/csrc/fully_fused_projection_2dgs_bwd.cu}、\path{..._packed_2dgs_bwd.cu} & 投影反向 \\
-\path{gsplat/cuda/include/2dgs.cuh} & 投影反向的核心 \code{compute_ray_transforms_aabb_vjp}；常量 \code{FILTER_INV_SQUARE} \\
+\path{gsplat/cuda/include/2dgs.cuh} & 投影反向的两步：\code{surfel_center_vjp}（\code{means2d}、\code{depths} 对 $M$ 的梯度）和 \code{ray_transforms_vjp}（$M$ 到 splat 参数）；常量 \code{FILTER_INV_SQUARE} \\
 \path{gsplat/cuda/csrc/isect_tiles.cu} & tile 求交、排序键、Compact Box（\code{cb_derive_q_from_ray_transform}） \\
 \path{gsplat/cuda/include/raster_alpha_2dgs.cuh} & 每个像素的 alpha（\code{surfel_alpha}）和混合（\code{surfel_blend}），两种前向 kernel 共用 \\
 \path{gsplat/cuda/csrc/rasterize_to_pixels_2dgs_fwd.cu}、\path{..._fwd_subtile.cuh} & 光栅化前向：\code{pixel} 和 \code{subtile} 两种 kernel \\
@@ -859,11 +859,12 @@ $\partial L / \partial x'_c = (\grad{M}_{\text{rast}})_{02} \cdot z$，$y$ 方�
 \code{DefaultStrategy(key_for_gradient="gradient_2dgs")} 拿它做致密化，因为 \code{means2d} 的梯度只来自低通项
 （第~\ref{sec:raster-bwd} 节），不适合作为致密化的依据。
 
-\subsection{投影反向（\texorpdfstring{\codeh{compute_ray_transforms_aabb_vjp}}{compute\_ray\_transforms\_aabb\_vjp}）}\label{sec:proj-bwd}
+\subsection{投影反向（\texorpdfstring{\codeh{surfel_center_vjp}、\codeh{ray_transforms_vjp}}{surfel\_center\_vjp, ray\_transforms\_vjp}）}\label{sec:proj-bwd}
 
-输入是第~\ref{sec:raster-bwd} 节的 $\grad{M}_{\text{rast}}$，以及 \code{means2d}、\code{depths}、\code{normals} 收到的梯度
-$\grad{\text{\code{means2d}}}$、$\grad{\text{depth}}$、$\grad{\vect{n}}$。以 $\grad{M} = \grad{M}_{\text{rast}}$ 为初值，依次加上深度和
-\code{means2d} 的贡献，再把 $\grad{M}$ 链式传回 splat 参数。
+\code{means2d} 和 \code{depths} 都是 $M$ 的函数，所以它们的梯度 $\grad{\text{\code{means2d}}}$、$\grad{\text{depth}}$ 先换算成对 $M$ 的梯度
+（第 1、2 步，\code{_SurfelCenters2DGS} 调用 \code{surfel_centers_bwd_2dgs}），autograd 再把它和第~\ref{sec:raster-bwd} 节的
+$\grad{M}_{\text{rast}}$ 相加，得到返回的 \code{ray_transforms} 收到的总梯度 $\grad{M}$。投影反向（第 3 步，
+\code{fully_fused_projection_bwd_2dgs}）拿到的就是这个总和，再把它和 \code{normals} 的梯度 $\grad{\vect{n}}$ 链式传回 splat 参数。
 \begin{enumerate}
 \item \textbf{深度}：\code{depths} $= M_{22}$，所以 $\grad{M}_{22} \mathrel{+}= \grad{\text{depth}}$。
 \item \textbf{\code{means2d}}：由第~\ref{sec:pullback}、\ref{sec:vieta} 节，\code{means2d} $= (S_{02}/S_{22},\ S_{12}/S_{22})$，其中
@@ -873,7 +874,6 @@ $\grad{\text{\code{means2d}}}$、$\grad{\text{depth}}$、$\grad{\vect{n}}$。以
     \frac{\partial (S_{02} / S_{22})}{\partial M_{wk}} = d_k \Big( \frac{M_{uk}}{S_{22}} - \frac{2 S_{02} M_{wk}}{S_{22}^2} \Big).
   \end{equation}
   提交 \code{3131b22} 修正了这里：之前在 $S_{02}$ 处只保留了 $M_{uk} M_{wk}$ 一项，对倾斜的 splat 误差约 10\%。
-  累加完成的 $\grad{M}$ 在代码中叫 \code{v_ray_transforms_total}。
 \item \textbf{链式法则回到 splat 参数}：由第~\ref{sec:ray} 节，$M = KU$，$U = [R s_u \vect{t}_u \mid R s_v \vect{t}_v \mid R\vect{p}_k + \vect{t}]$。
   先得到 $U$ 的梯度，再把它的三列转回世界系，记作 $\vect{g}_0, \vect{g}_1, \vect{g}_2$（代码中这个矩阵叫 \code{v_RS}）：
   \begin{equation}
@@ -909,8 +909,7 @@ $M = K\, [R \mid \vect{t}]\, P_h$。下面的 $\grad{M}$ 指第~\ref{sec:proj-bw
   \end{equation}
   只对 \code{radii > 0} 的条目求和。具体实现由环境变量 \code{GSPLAT_GRAD_K_2DGS_IMPL} 选择：\code{reference}、
   \code{direct} 或 \code{visible_single_camera}（默认），测试保证它们和 \code{reference} 一致。
-\item \textbf{packed 模式}用的不是第~\ref{sec:proj-bwd} 节累加后的 $\grad{M}$，而是 $\grad{M}_{\text{rast}}$，也没有法向项，
-  所以相机梯度不完整（docstring 里有警告）。
+\item \textbf{packed 模式}同样用第~\ref{sec:proj-bwd} 节的总梯度 $\grad{M}$，但 \code{viewmats} 的梯度没有法向项（docstring 里有警告）。
 \item 两种模式都会把相机梯度中的 NaN 和 Inf 置为 0。
 \end{itemize}
 
@@ -1006,7 +1005,7 @@ $M = K\, [R \mid \vect{t}]\, P_h$。下面的 $\grad{M}$ 指第~\ref{sec:proj-bw
   （1、2、3、4、8、16、…、512），\code{rasterize_to_pixels_2dgs} 会在深度通道\textbf{之后}补上未初始化的通道
   （\code{torch.empty}），这时“最后一个通道”就不再是深度。
 \item \textbf{非 packed 模式下，被剔除条目的 \code{means2d}、\code{ray_transforms}、\code{normals} 是未初始化的}（第~\ref{sec:cull} 节）。
-\item \textbf{packed 模式下相机梯度不完整}（第~\ref{sec:cam-bwd} 节）。
+\item \textbf{packed 模式下 \code{viewmats} 的梯度缺法向项}（第~\ref{sec:cam-bwd} 节）。
 \item \textbf{\code{absgrad} 只作用于 \code{means2d}}，而 \code{means2d} 的梯度只来自低通项；\code{gradient_2dgs} 没有 \code{.absgrad}。
 \item \textbf{$K$ 的 skew 被忽略}（第~\ref{sec:ray} 节）。
 \item \textbf{梯度不能逐位复现}（\code{atomicAdd}，第~\ref{sec:raster-bwd} 节）。

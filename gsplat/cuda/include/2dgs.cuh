@@ -8,27 +8,22 @@
 
 namespace gsplat {
 
+// VJP of the splat-centre outputs that the projection derives from the ray
+// transform M (row-major rows M_u, M_v, M_w; see fully_fused_projection_2dgs_fwd.cu):
+//   means2d = (S_02, S_12) / S_22 with the dual conic S = M diag(1, 1, -1) M^T,
+//   depths  = M_w.z (camera z of the splat centre; K's last row is (0, 0, 1)).
+// Adds dL/dM to v_ray_transforms[i][j] (row i, column j).
 template <typename T>
-inline __device__ void compute_ray_transforms_aabb_vjp(
+inline __device__ void surfel_center_vjp(
     const T *ray_transforms,
-    const T *v_means2d,
-    const vec3<T> v_normals,
-    const mat3<T> R,    // world-to-camera rotation
-    const mat3<T> K,    // camera intrinsics
-    const vec3<T> cam_pos,
-    const vec3<T> mean_c,
-    const vec4<T> quat,
-    const vec2<T> scale,
-    mat3<T> &_v_ray_transforms,
-    vec4<T> &v_quat,
-    vec2<T> &v_scale,
-    vec3<T> &v_mean
+    const T v_mean2d_x,
+    const T v_mean2d_y,
+    const T v_depth,
+    mat3<T> &v_ray_transforms
 ) {
-    // Callers fold the center-depth adjoint into entry [2][2]. Add the
-    // projected-footprint center contribution to the same matrix adjoint.
-    if (v_means2d[0] != 0 || v_means2d[1] != 0) {
-        // mean2d = (S_02, S_12) / S_22 with the dual conic S = M diag(1, 1, -1) M^T;
-        // see fully_fused_projection_2dgs_fwd.cu. ray_transforms[6..8] is row M_w.
+    v_ray_transforms[2][2] += v_depth;
+    if (v_mean2d_x != 0 || v_mean2d_y != 0) {
+        // ray_transforms[6..8] is row M_w.
         const T S_22 = ray_transforms[6] * ray_transforms[6] + ray_transforms[7] * ray_transforms[7] -
                        ray_transforms[8] * ray_transforms[8];
         const T f = 1 / (S_22);
@@ -52,17 +47,34 @@ inline __device__ void compute_ray_transforms_aabb_vjp(
         const T dpy_dT31 = ray_transforms[4] * f + 2 * dpy_dS22 * ray_transforms[7];
         const T dpy_dT32 = -ray_transforms[5] * f - 2 * dpy_dS22 * ray_transforms[8];
 
-        _v_ray_transforms[0][0] += v_means2d[0] * dpx_dT00;
-        _v_ray_transforms[0][1] += v_means2d[0] * dpx_dT01;
-        _v_ray_transforms[0][2] += v_means2d[0] * dpx_dT02;
-        _v_ray_transforms[1][0] += v_means2d[1] * dpy_dT10;
-        _v_ray_transforms[1][1] += v_means2d[1] * dpy_dT11;
-        _v_ray_transforms[1][2] += v_means2d[1] * dpy_dT12;
-        _v_ray_transforms[2][0] += v_means2d[0] * dpx_dT30 + v_means2d[1] * dpy_dT30;
-        _v_ray_transforms[2][1] += v_means2d[0] * dpx_dT31 + v_means2d[1] * dpy_dT31;
-        _v_ray_transforms[2][2] += v_means2d[0] * dpx_dT32 + v_means2d[1] * dpy_dT32;
+        v_ray_transforms[0][0] += v_mean2d_x * dpx_dT00;
+        v_ray_transforms[0][1] += v_mean2d_x * dpx_dT01;
+        v_ray_transforms[0][2] += v_mean2d_x * dpx_dT02;
+        v_ray_transforms[1][0] += v_mean2d_y * dpy_dT10;
+        v_ray_transforms[1][1] += v_mean2d_y * dpy_dT11;
+        v_ray_transforms[1][2] += v_mean2d_y * dpy_dT12;
+        v_ray_transforms[2][0] += v_mean2d_x * dpx_dT30 + v_mean2d_y * dpy_dT30;
+        v_ray_transforms[2][1] += v_mean2d_x * dpx_dT31 + v_mean2d_y * dpy_dT31;
+        v_ray_transforms[2][2] += v_mean2d_x * dpx_dT32 + v_mean2d_y * dpy_dT32;
     }
+}
 
+// VJP of M = K [R s_u t_u | R s_v t_v | R p_k + t] and of the camera-space normal
+// R t_w, given the total dL/dM (the rasterizer's term plus the splat-centre terms
+// of surfel_center_vjp, summed by autograd).
+template <typename T>
+inline __device__ void ray_transforms_vjp(
+    const vec3<T> v_normals,
+    const mat3<T> R,    // world-to-camera rotation
+    const mat3<T> K,    // camera intrinsics
+    const vec3<T> mean_c,
+    const vec4<T> quat,
+    const vec2<T> scale,
+    const mat3<T> &_v_ray_transforms,
+    vec4<T> &v_quat,
+    vec2<T> &v_scale,
+    vec3<T> &v_mean
+) {
     mat3<T> R_splat = quat_to_rotmat(quat);
     // _v_ray_transforms[i][j] is dL/d(ray transform)_ij: it was filled from a
     // row-major buffer, so as a GLM matrix it holds the transpose.

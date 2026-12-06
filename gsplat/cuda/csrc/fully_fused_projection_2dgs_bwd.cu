@@ -30,18 +30,14 @@ __global__ void fully_fused_projection_bwd_2dgs_kernel(
     const int32_t image_height,
     // fwd outputs
     const int32_t *__restrict__ radii, // [C, N]
-    const T *__restrict__ ray_transforms,      // [C, N, 3, 3]
     // grad outputs
-    const T *__restrict__ v_means2d, // [C, N, 2]
-    const T *__restrict__ v_depths,  // [C, N]
-    const T *__restrict__ v_normals, // [C, N, 3]
+    const T *__restrict__ v_normals,        // [C, N, 3]
+    const T *__restrict__ v_ray_transforms, // [C, N, 3, 3], total dL/dM
     // grad inputs
-    T *__restrict__ v_ray_transforms,  // [C, N, 3, 3]
     T *__restrict__ v_means,   // [N, 3]
     T *__restrict__ v_quats,   // [N, 4]
     T *__restrict__ v_scales,  // [N, 3]
-    T *__restrict__ v_viewmats, // [C, 4, 4]
-    T *__restrict__ v_ray_transforms_total // [C, N, 3, 3]
+    T *__restrict__ v_viewmats // [C, 4, 4] optional
 ) {
     // parallelize over C * N.
     uint32_t idx = cg::this_grid().thread_rank();
@@ -56,15 +52,8 @@ __global__ void fully_fused_projection_bwd_2dgs_kernel(
     viewmats += cid * 16;
     Ks += cid * 9;
 
-    ray_transforms += idx * 9;
-
-    v_means2d += idx * 2;
-    v_depths += idx;
     v_normals += idx * 3;
     v_ray_transforms += idx * 9;
-    if (v_ray_transforms_total != nullptr) {
-        v_ray_transforms_total += idx * 9;
-    }
 
     // transform Gaussian to camera space
     mat3<T> R = mat3<T>(
@@ -103,40 +92,14 @@ __global__ void fully_fused_projection_bwd_2dgs_kernel(
         v_ray_transforms[8]
     );
 
-    _v_ray_transforms[2][2] += v_depths[0];
-
     vec3<T> v_normal = glm::make_vec3(v_normals);
 
     vec3<T> v_mean(0.f);
     vec2<T> v_scale(0.f);
     vec4<T> v_quat(0.f);
-    compute_ray_transforms_aabb_vjp(
-        ray_transforms,
-        v_means2d,
-        v_normal,
-        R,
-        K,
-        t,
-        mean_c,
-        quat,
-        scale,
-        _v_ray_transforms,
-        v_quat,
-        v_scale,
-        v_mean
+    ray_transforms_vjp(
+        v_normal, R, K, mean_c, quat, scale, _v_ray_transforms, v_quat, v_scale, v_mean
     );
-
-    if (v_ray_transforms_total != nullptr) {
-        v_ray_transforms_total[0] = _v_ray_transforms[0][0];
-        v_ray_transforms_total[1] = _v_ray_transforms[0][1];
-        v_ray_transforms_total[2] = _v_ray_transforms[0][2];
-        v_ray_transforms_total[3] = _v_ray_transforms[1][0];
-        v_ray_transforms_total[4] = _v_ray_transforms[1][1];
-        v_ray_transforms_total[5] = _v_ray_transforms[1][2];
-        v_ray_transforms_total[6] = _v_ray_transforms[2][0];
-        v_ray_transforms_total[7] = _v_ray_transforms[2][1];
-        v_ray_transforms_total[8] = _v_ray_transforms[2][2];
-    }
 
     // #if __CUDA_ARCH__ >= 700
     // write out results with warp-level reduction
@@ -193,26 +156,22 @@ __global__ void fully_fused_projection_bwd_2dgs_kernel(
     }
 }
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 fully_fused_projection_bwd_2dgs_tensor(
     // fwd inputs
     const torch::Tensor &means,    // [N, 3]
     const torch::Tensor &quats,    // [N, 4]
-    const torch::Tensor &scales,   // [N, 2]
+    const torch::Tensor &scales,   // [N, 3]
     const torch::Tensor &viewmats, // [C, 4, 4]
     const torch::Tensor &Ks,       // [C, 3, 3]
     const uint32_t image_width,
     const uint32_t image_height,
     // fwd outputs
-    const torch::Tensor &radii,  // [C, N]
-    const torch::Tensor &ray_transforms, // [C, N, 3, 3]
+    const torch::Tensor &radii, // [C, N]
     // grad outputs
-    const torch::Tensor &v_means2d, // [C, N, 2]
-    const torch::Tensor &v_depths,  // [C, N]
-    const torch::Tensor &v_normals, // [C, N, 3]
-    const torch::Tensor &v_ray_transforms,  // [C, N, 3, 3]
-    const bool viewmats_requires_grad,
-    const bool camera_requires_grad
+    const torch::Tensor &v_normals,        // [C, N, 3]
+    const torch::Tensor &v_ray_transforms, // [C, N, 3, 3], total dL/dM
+    const bool viewmats_requires_grad
 ) {
     GSPLAT_DEVICE_GUARD(means);
     GSPLAT_CHECK_INPUT(means);
@@ -221,9 +180,6 @@ fully_fused_projection_bwd_2dgs_tensor(
     GSPLAT_CHECK_INPUT(viewmats);
     GSPLAT_CHECK_INPUT(Ks);
     GSPLAT_CHECK_INPUT(radii);
-    GSPLAT_CHECK_INPUT(ray_transforms);
-    GSPLAT_CHECK_INPUT(v_means2d);
-    GSPLAT_CHECK_INPUT(v_depths);
     GSPLAT_CHECK_INPUT(v_normals);
     GSPLAT_CHECK_INPUT(v_ray_transforms);
 
@@ -234,12 +190,9 @@ fully_fused_projection_bwd_2dgs_tensor(
     torch::Tensor v_means = torch::zeros_like(means);
     torch::Tensor v_quats = torch::zeros_like(quats);
     torch::Tensor v_scales = torch::zeros_like(scales);
-    torch::Tensor v_viewmats, v_ray_transforms_total;
+    torch::Tensor v_viewmats;
     if (viewmats_requires_grad) {
         v_viewmats = torch::zeros_like(viewmats);
-    }
-    if (camera_requires_grad) {
-        v_ray_transforms_total = torch::zeros_like(v_ray_transforms);
     }
     if (C && N) {
         fully_fused_projection_bwd_2dgs_kernel<float>
@@ -257,19 +210,89 @@ fully_fused_projection_bwd_2dgs_tensor(
                 image_width,
                 image_height,
                 radii.data_ptr<int32_t>(),
-                ray_transforms.data_ptr<float>(),
-                v_means2d.data_ptr<float>(),
-                v_depths.data_ptr<float>(),
                 v_normals.data_ptr<float>(),
                 v_ray_transforms.data_ptr<float>(),
                 v_means.data_ptr<float>(),
                 v_quats.data_ptr<float>(),
                 v_scales.data_ptr<float>(),
-                viewmats_requires_grad ? v_viewmats.data_ptr<float>() : nullptr,
-                camera_requires_grad ? v_ray_transforms_total.data_ptr<float>() : nullptr
+                viewmats_requires_grad ? v_viewmats.data_ptr<float>() : nullptr
             );
     }
-    return std::make_tuple(v_means, v_quats, v_scales, v_viewmats, v_ray_transforms_total);
+    return std::make_tuple(v_means, v_quats, v_scales, v_viewmats);
+}
+
+/****************************************************************************
+ * Splat-centre outputs of the 2DGS projection, backward
+ ****************************************************************************/
+
+// dL/dM of means2d and depths, which the projection derives from the ray
+// transform M; see surfel_center_vjp. Rows are [C * N] (unpacked) or [nnz]
+// (packed); culled rows (radii <= 0, M never written) get 0.
+template <typename T>
+__global__ void surfel_centers_bwd_2dgs_kernel(
+    const uint32_t n_rows,
+    const int32_t *__restrict__ radii,     // [n_rows]
+    const T *__restrict__ ray_transforms,  // [n_rows, 3, 3]
+    const T *__restrict__ v_means2d,       // [n_rows, 2] optional
+    const T *__restrict__ v_depths,        // [n_rows] optional
+    T *__restrict__ v_ray_transforms       // [n_rows, 3, 3], zero-initialized
+) {
+    const uint32_t idx = cg::this_grid().thread_rank();
+    if (idx >= n_rows || radii[idx] <= 0) {
+        return;
+    }
+    mat3<T> v_M(0.f);
+    surfel_center_vjp<T>(
+        ray_transforms + idx * 9,
+        v_means2d != nullptr ? v_means2d[idx * 2] : T(0),
+        v_means2d != nullptr ? v_means2d[idx * 2 + 1] : T(0),
+        v_depths != nullptr ? v_depths[idx] : T(0),
+        v_M
+    );
+    v_ray_transforms += idx * 9;
+    GSPLAT_PRAGMA_UNROLL
+    for (uint32_t i = 0; i < 3; ++i) {
+        GSPLAT_PRAGMA_UNROLL
+        for (uint32_t j = 0; j < 3; ++j) {
+            v_ray_transforms[i * 3 + j] = v_M[i][j];
+        }
+    }
+}
+
+torch::Tensor surfel_centers_bwd_2dgs_tensor(
+    const torch::Tensor &radii,                    // [C, N] or [nnz]
+    const torch::Tensor &ray_transforms,           // [C, N, 3, 3] or [nnz, 3, 3]
+    const at::optional<torch::Tensor> &v_means2d,  // [C, N, 2] or [nnz, 2]
+    const at::optional<torch::Tensor> &v_depths    // [C, N] or [nnz]
+) {
+    GSPLAT_DEVICE_GUARD(ray_transforms);
+    GSPLAT_CHECK_INPUT(radii);
+    GSPLAT_CHECK_INPUT(ray_transforms);
+    if (v_means2d.has_value()) {
+        GSPLAT_CHECK_INPUT(v_means2d.value());
+    }
+    if (v_depths.has_value()) {
+        GSPLAT_CHECK_INPUT(v_depths.value());
+    }
+    const uint32_t n_rows = radii.numel();
+    TORCH_CHECK(ray_transforms.numel() == 9 * (int64_t)n_rows, "ray_transforms must hold 3x3 per row of radii");
+    torch::Tensor v_ray_transforms = torch::zeros_like(ray_transforms);
+    if (n_rows) {
+        at::cuda::CUDAStream stream = at::cuda::getCurrentCUDAStream();
+        surfel_centers_bwd_2dgs_kernel<float>
+            <<<(n_rows + GSPLAT_N_THREADS - 1) / GSPLAT_N_THREADS,
+               GSPLAT_N_THREADS,
+               0,
+               stream>>>(
+                n_rows,
+                radii.data_ptr<int32_t>(),
+                ray_transforms.data_ptr<float>(),
+                v_means2d.has_value() ? v_means2d.value().data_ptr<float>() : nullptr,
+                v_depths.has_value() ? v_depths.value().data_ptr<float>() : nullptr,
+                v_ray_transforms.data_ptr<float>()
+            );
+    }
+    return v_ray_transforms;
 }
 
 } // namespace gsplat

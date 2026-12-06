@@ -33,14 +33,11 @@ __global__ void fully_fused_projection_packed_bwd_2dgs_kernel(
     // fwd outputs
     const int64_t *__restrict__ camera_ids,   // [nnz]
     const int64_t *__restrict__ gaussian_ids, // [nnz]
-    const T *__restrict__ ray_transforms,             // [nnz, 3]
     // grad outputs
-    const T *__restrict__ v_means2d, // [nnz, 2]
-    const T *__restrict__ v_depths,  // [nnz]
-    const T *__restrict__ v_normals, // [nnz, 3]
+    const T *__restrict__ v_normals,        // [nnz, 3]
+    const T *__restrict__ v_ray_transforms, // [nnz, 3, 3], total dL/dM
     const bool sparse_grad, // whether the outputs are in COO format [nnz, ...]
     // grad inputs
-    T *__restrict__ v_ray_transforms,
     T *__restrict__ v_means,   // [N, 3] or [nnz, 3]
     T *__restrict__ v_quats,   // [N, 4] or [nnz, 4] Optional
     T *__restrict__ v_scales,  // [N, 3] or [nnz, 3] Optional
@@ -59,11 +56,7 @@ __global__ void fully_fused_projection_packed_bwd_2dgs_kernel(
     viewmats += cid * 16;
     Ks += cid * 9;
 
-    ray_transforms += idx * 9;
-
-    v_means2d += idx * 2;
     v_normals += idx * 3;
-    v_depths += idx;
     v_ray_transforms += idx * 9;
 
     // transform Gaussian to camera space
@@ -102,27 +95,13 @@ __global__ void fully_fused_projection_packed_bwd_2dgs_kernel(
         v_ray_transforms[8]
     );
 
-    _v_ray_transforms[2][2] += v_depths[0];
-
     vec3<T> v_normal = glm::make_vec3(v_normals);
 
     vec3<T> v_mean(0.f);
     vec2<T> v_scale(0.f);
     vec4<T> v_quat(0.f);
-    compute_ray_transforms_aabb_vjp<T>(
-        ray_transforms,
-        v_means2d,
-        v_normal,
-        R,
-        K,
-        t,
-        mean_c,
-        quat,
-        scale,
-        _v_ray_transforms,
-        v_quat,
-        v_scale,
-        v_mean
+    ray_transforms_vjp<T>(
+        v_normal, R, K, mean_c, quat, scale, _v_ray_transforms, v_quat, v_scale, v_mean
     );
 
     auto warp = cg::tiled_partition<32>(cg::this_thread_block());
@@ -187,12 +166,9 @@ fully_fused_projection_packed_bwd_2dgs_tensor(
     // fwd outputs
     const torch::Tensor &camera_ids,   // [nnz]
     const torch::Tensor &gaussian_ids, // [nnz]
-    const torch::Tensor &ray_transforms,       // [nnz, 3, 3]
     // grad outputs
-    const torch::Tensor &v_means2d, // [nnz, 2]
-    const torch::Tensor &v_depths,  // [nnz]
-    const torch::Tensor &v_ray_transforms,  // [nnz, 3, 3]
-    const torch::Tensor &v_normals, // [nnz, 3]
+    const torch::Tensor &v_ray_transforms, // [nnz, 3, 3], total dL/dM
+    const torch::Tensor &v_normals,        // [nnz, 3]
     const bool viewmats_requires_grad,
     const bool sparse_grad
 ) {
@@ -205,9 +181,6 @@ fully_fused_projection_packed_bwd_2dgs_tensor(
     GSPLAT_CHECK_INPUT(Ks);
     GSPLAT_CHECK_INPUT(camera_ids);
     GSPLAT_CHECK_INPUT(gaussian_ids);
-    GSPLAT_CHECK_INPUT(ray_transforms);
-    GSPLAT_CHECK_INPUT(v_means2d);
-    GSPLAT_CHECK_INPUT(v_depths);
     GSPLAT_CHECK_INPUT(v_normals);
     GSPLAT_CHECK_INPUT(v_ray_transforms);
 
@@ -257,12 +230,9 @@ fully_fused_projection_packed_bwd_2dgs_tensor(
                 image_height,
                 camera_ids.data_ptr<int64_t>(),
                 gaussian_ids.data_ptr<int64_t>(),
-                ray_transforms.data_ptr<float>(),
-                v_means2d.data_ptr<float>(),
-                v_depths.data_ptr<float>(),
                 v_normals.data_ptr<float>(),
-                sparse_grad,
                 v_ray_transforms.data_ptr<float>(),
+                sparse_grad,
                 v_means.data_ptr<float>(),
                 v_quats.data_ptr<float>(),
                 v_scales.data_ptr<float>(),
