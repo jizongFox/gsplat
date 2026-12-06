@@ -207,7 +207,8 @@ def proj(
     Args:
         means: Gaussian means. [C, N, 3]
         covars: Gaussian covariances. [C, N, 3, 3]
-        Ks: Camera intrinsics. [C, 3, 3]
+        Ks: Camera intrinsics. [C, 3, 3]. They receive no gradient; use
+            :func:`fully_fused_projection` to optimize intrinsics.
         width: Image width.
         height: Image height.
 

@@ -283,7 +283,16 @@ def test_projection(
 
 
 def _check_Ks_grad(
-    means, quats, scales, viewmats, Ks, width, height, packed, calc_compensations, camera_model
+    means,
+    quats,
+    scales,
+    viewmats,
+    Ks,
+    width,
+    height,
+    packed,
+    calc_compensations,
+    camera_model,
 ):
     """Compares the intrinsics gradient of each projected output with autograd
     through the PyTorch projection, on the Gaussians both implementations project."""
