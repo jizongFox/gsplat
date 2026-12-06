@@ -1381,19 +1381,26 @@ def _grad_K_2dgs(
     Ks: Tensor,
     radii: Tensor,
     ray_transforms: Tensor,
-    v_ray_transforms: Tensor,
+    v_ray_transforms_total: Tensor,
 ) -> Tensor:
-    """dL/dKs of the ray transforms M = K X, [C, N, 3, 3].
+    """dL/dKs [C, 3, 3] of the ray transforms M = K X [C, N, 3, 3].
 
-    The projection kernels build K from fx, fy, cx and cy, so the rows of M are
+    X is the projection kernels' uv_to_cam, and v_ray_transforms_total is the
+    projection backward's total dL/dM, with the means2d and depth terms; the
+    rasterizer's term alone gives a partial gradient. The projection kernels
+    build K from fx, fy, cx and cy, so the rows of M are
     M_u = fx X_u + cx X_w, M_v = fy X_v + cy X_w and M_w = X_w, and
     dL/dfx = <v_M_u, X_u>, dL/dcx = <v_M_u, X_w>, dL/dfy = <v_M_v, X_v>,
     dL/dcy = <v_M_v, X_w>. Culled rows (radii == 0) are skipped: the forward
     never writes their ray transforms.
     """
     visible = (radii > 0)[..., None]  # [C, N, 1]
-    M_u, M_v, M_w = (torch.where(visible, ray_transforms[..., i, :], 0.0) for i in range(3))
-    v_M_u, v_M_v = (torch.where(visible, v_ray_transforms[..., i, :], 0.0) for i in range(2))
+    M_u, M_v, M_w = (
+        torch.where(visible, ray_transforms[..., i, :], 0.0) for i in range(3)
+    )
+    v_M_u, v_M_v = (
+        torch.where(visible, v_ray_transforms_total[..., i, :], 0.0) for i in range(2)
+    )
     fx, fy = Ks[:, 0, 0, None, None], Ks[:, 1, 1, None, None]
     cx, cy = Ks[:, 0, 2, None, None], Ks[:, 1, 2, None, None]
     X_u = (M_u - cx * M_w) / fx
@@ -1413,9 +1420,8 @@ def _v_viewmats_2dgs_unpacked(
     means: Tensor,
     quats: Tensor,
     scales: Tensor,
-    viewmats: Tensor,
     Ks: Tensor,
-    v_ray_transforms: Tensor,
+    v_ray_transforms_total: Tensor,
 ) -> Tensor:
     C = Ks.shape[0]
     N = means.shape[0]
@@ -1432,7 +1438,7 @@ def _v_viewmats_2dgs_unpacked(
     RS_t[:, :2, :3] = RS_wl[:, :, :2].transpose(-1, -2)
     RS_t[:, 2, :3] = means
     RS_t[:, 2, 3] = 1
-    return torch.einsum("cab,cnbd,nde->cae", Kt4, v_ray_transforms, RS_t)
+    return torch.einsum("cab,cnbd,nde->cae", Kt4, v_ray_transforms_total, RS_t)
 
 
 _Projection2DGSUnpacked = Tuple[
@@ -1531,7 +1537,7 @@ def fully_fused_projection_2dgs(
     .. warning::
 
         Gradients with respect to `viewmats` and `Ks` need `packed=False`: with
-        `packed=True` the backward raises if either needs a gradient. Only `fx`,
+        `packed=True` the backward raises if either requires grad. Only `fx`,
         `fy`, `cx` and `cy` of `Ks` are used, so the other entries receive zero
         gradient.
 
@@ -1741,9 +1747,8 @@ class _FullyFusedProjection2DGS(torch.autograd.Function):
                 means=means,
                 quats=quats,
                 scales=scales,
-                viewmats=viewmats,
                 Ks=Ks,
-                v_ray_transforms=v_ray_transforms_total,
+                v_ray_transforms_total=v_ray_transforms_total,
             )
             v_viewmats = v_viewmats + v_viewmats_direct
         if not ctx.needs_input_grad[4]:
@@ -1753,7 +1758,7 @@ class _FullyFusedProjection2DGS(torch.autograd.Function):
                 Ks=Ks,
                 radii=radii,
                 ray_transforms=ray_transforms,
-                v_ray_transforms=v_ray_transforms_total,
+                v_ray_transforms_total=v_ray_transforms_total,
             )
 
         if isinstance(v_viewmats, torch.Tensor):
@@ -1861,12 +1866,15 @@ class _FullyFusedProjectionPacked2DGS(torch.autograd.Function):
         width = ctx.width
         height = ctx.height
         sparse_grad = ctx.sparse_grad
-        # The packed backward only has the rasterizer's ray transform gradient,
-        # not the means2d, depth and normal terms that camera gradients need.
+        # The packed CUDA backward returns neither the total ray transform
+        # gradient (with the means2d and depth terms) nor the normal term that
+        # camera gradients need. needs_input_grad is fixed when the forward
+        # runs, so this raises whenever viewmats or Ks require grad.
         if ctx.needs_input_grad[3] or ctx.needs_input_grad[4]:
             raise NotImplementedError(
                 "fully_fused_projection_2dgs does not support gradients for "
-                "viewmats or Ks with packed=True; use packed=False."
+                "viewmats or Ks with packed=True; use packed=False, or detach "
+                "viewmats and Ks if they need no gradient."
             )
 
         v_means, v_quats, v_scales, _ = _make_lazy_cuda_func(

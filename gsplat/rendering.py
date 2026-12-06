@@ -1076,7 +1076,7 @@ def rasterization_2dgs(
     .. warning::
         Gradients with respect to camera transforms `viewmats` and intrinsics `Ks`
         need `packed=False`: with `packed=True` the backward raises if either
-        needs a gradient. Only `fx`, `fy`, `cx` and `cy` of `Ks` are used, so the
+        requires grad. Only `fx`, `fy`, `cx` and `cy` of `Ks` are used, so the
         other entries receive zero gradient.
 
     Args:

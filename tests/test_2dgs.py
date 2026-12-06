@@ -274,7 +274,6 @@ def test_projection_2dgs_Ks_grad_skips_culled_rows(test_data):
     del poison
 
     actual = grad_K(means, quats, scales)
-    assert torch.isfinite(actual).all()
     torch.testing.assert_close(actual, expected)
 
 
