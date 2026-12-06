@@ -5,7 +5,7 @@ import torch
 
 
 device = torch.device("cuda:0")
-SUPPORTED_CHANNELS = (*range(1, 10), 16, 32, 64)
+SUPPORTED_CHANNELS = (*range(1, 10), 16, 17, 32, 33, 64)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")

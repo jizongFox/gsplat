@@ -134,7 +134,7 @@ def _raw_scene(s, forward, masks=None, backgrounds=True):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
-@pytest.mark.parametrize("channels", [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 32, 64])
+@pytest.mark.parametrize("channels", [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 32, 33, 64])
 def test_2dgs_subtile_forward_is_identical(channels):
     # 250x170 leaves partial edge tiles; 1-4 channels are staged in shared memory
     s = _garden(channels)

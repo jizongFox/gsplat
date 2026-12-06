@@ -785,7 +785,7 @@ def test_isect_compact_box_invalid_conic_skip(test_data):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
-@pytest.mark.parametrize("channels", [3, 5, 6, 7, 8, 9, 10, 32, 64])
+@pytest.mark.parametrize("channels", [3, 5, 6, 7, 8, 9, 10, 17, 32, 33, 64])
 def test_rasterize_to_pixels(test_data, channels: int):
     from gsplat.cuda._torch_impl import _rasterize_to_pixels
     from gsplat.cuda._wrapper import (
