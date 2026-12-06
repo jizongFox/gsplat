@@ -31,10 +31,10 @@
 |---|---|
 | `gsplat/rendering.py`：`rasterization_2dgs` | 入口，串起整个流程 |
 | `gsplat/cuda/_wrapper.py` | Python 封装和 autograd：`fully_fused_projection_2dgs`、`rasterize_to_pixels_2dgs`、`rasterize_to_indices_in_range_2dgs`、`projected_surfel_radii`；相机梯度 `_grad_K_2dgs_*`、`_v_viewmats_2dgs_*` |
-| `gsplat/cuda/csrc/fully_fused_projection_2dgs_fwd.cu` | 投影前向（非 packed）：射线变换、`radii`、法向；`surfel_centers_fwd_2dgs` 由射线变换算出 `means2d`、`depths` |
+| `gsplat/cuda/csrc/fully_fused_projection_2dgs_fwd.cu` | 投影前向（非 packed）：射线变换、`means2d`、`radii`、`depths`、法向 |
 | `gsplat/cuda/csrc/fully_fused_projection_packed_2dgs_fwd.cu` | 投影前向（packed） |
 | `gsplat/cuda/csrc/fully_fused_projection_2dgs_bwd.cu`、`fully_fused_projection_packed_2dgs_bwd.cu` | 投影反向 |
-| `gsplat/cuda/include/2dgs.cuh` | 椭圆中心 `surfel_center`（剔除和 `means2d` 共用）；投影反向的两步：`surfel_center_vjp`（`means2d`、`depths` 对 `M` 的梯度）和 `ray_transforms_vjp`（`M` 到 splat 参数）；常量 `FILTER_INV_SQUARE` |
+| `gsplat/cuda/include/2dgs.cuh` | 椭圆中心 `surfel_center`（两个投影 kernel 共用）；投影反向的两步：`surfel_center_vjp`（`means2d`、`depths` 对 `M` 的梯度）和 `ray_transforms_vjp`（`M` 到 splat 参数）；常量 `FILTER_INV_SQUARE` |
 | `gsplat/cuda/csrc/isect_tiles.cu` | tile 求交、排序键、Compact Box（`cb_derive_q_from_ray_transform`） |
 | `gsplat/cuda/include/raster_alpha_2dgs.cuh` | 每个像素的 alpha（`surfel_alpha`）和混合（`surfel_blend`），两种前向 kernel 共用 |
 | `gsplat/cuda/csrc/rasterize_to_pixels_2dgs_fwd.cu`、`rasterize_to_pixels_2dgs_fwd_subtile.cuh` | 光栅化前向：`pixel` 和 `subtile` 两种 kernel |
@@ -208,9 +208,7 @@ CUDA kernel 里用 `g * 9 + 0..2` 读 `M_u`，`g * 9 + 3..5` 读 `M_v`，`g * 9 
 - `radius <= radius_clip`（`radius` 是投影的像素半径，见 5.8 节）；
 - 包围盒 `[means2d ± radius]` 完全在图像外。
 
-投影 kernel 只输出 `radii`、`ray_transforms`、`normals`（packed 时还有 `camera_ids`、`gaussian_ids`）。`means2d` 和 `depths` 由 `_SurfelCenters2DGS`（CUDA 里是 `surfel_centers_fwd_2dgs`）从 `ray_transforms` 算出：`means2d` 用的是和剔除相同的 `surfel_center`（5.4 节），`depths = M[2][2]`，就是 `mean_c.z`。
-
-非 packed 模式下，被剔除条目的 `ray_transforms`、`normals` 不会被写入，内容是未初始化的内存；`means2d`、`depths` 为 0。只应读取 `radii > 0` 的条目。
+非 packed 模式下，被剔除条目的 `means2d`、`ray_transforms`、`normals` 不会被写入，内容是未初始化的内存（`depths` 初始化为 0）。只应读取 `radii > 0` 的条目。
 
 ---
 
@@ -715,7 +713,7 @@ v_densify = ( v_M_rast[0][2],  v_M_rast[1][2] ) · M[2][2]
 
 ### 8.3 投影反向（`2dgs.cuh` 的 `surfel_center_vjp` 和 `ray_transforms_vjp`）
 
-`means2d` 和 `depths` 由 `M` 算出（4.4 节），所以它们的梯度先换算成对 `M` 的梯度（第 1、2 步，`_SurfelCenters2DGS` 调用 `surfel_centers_bwd_2dgs`），autograd 再把它和 8.1 节的 `v_M_rast` 相加，得到返回的 `ray_transforms` 收到的总梯度 `v_M`。投影反向（第 3 步，`fully_fused_projection_bwd_2dgs`）拿到的就是这个总和，再把它和 `normals` 的梯度 `v_normal` 链式传回 splat 参数。
+`means2d` 和 `depths` 都是 `M` 的函数（`surfel_center(M)` 和 `M[2][2]`）。投影 kernel 剔除时已经算出它们，`_Means2dDepthsGradsToRayTransforms` 在前向原样返回这些值，只负责反向：它们的梯度先换算成对 `M` 的梯度（第 1、2 步，`surfel_centers_bwd_2dgs`），autograd 再把它和 8.1 节的 `v_M_rast` 相加，得到返回的 `ray_transforms` 收到的总梯度 `v_M`。投影反向（第 3 步，`fully_fused_projection_bwd_2dgs`）拿到的就是这个总和，再把它和 `normals` 的梯度 `v_normal` 链式传回 splat 参数。
 
 1. **深度**：`depths = M[2][2]`，所以 `v_M[2][2] += v_depth`。
 2. **means2d**：由 5.2、5.3 节，`means2d = (S_02 / S_22, S_12 / S_22)`，其中 `S_ij = M_i C M_jᵀ = Σ_k d_k · M_i[k] · M_j[k]`。对它关于 `M_u`、`M_v`、`M_w` 求导，加到 `v_M` 上。`M_w` 同时出现在 `S_02`（或 `S_12`）和 `S_22` 中：
@@ -830,7 +828,7 @@ P_h = [[s_u t_u,  s_v t_v,  p_k],
 4. **tile 覆盖范围是近似的**（5.8 节）：3σ 范围由 1σ 椭圆放大得到，并且在 3σ 处截断。
 5. **`"RGB+D"`、`"RGB+ED"` 目前必须传 `backgrounds`**：`rendering.py` 里直接执行 `torch.cat((backgrounds, ...))`，`backgrounds=None` 时会报 `TypeError`。
 6. **中位深度和 distortion 读的是最后一个颜色通道**：只在深度模式下有意义。另外，如果 `D + 1` 不是支持的通道数（1、2、3、4、8、16、…、512），`rasterize_to_pixels_2dgs` 会在深度通道**之后**补上未初始化的通道（`torch.empty`），这时“最后一个通道”就不再是深度。
-7. **非 packed 模式下，被剔除条目的 `ray_transforms`、`normals` 是未初始化的**，`means2d`、`depths` 为 0（4.4 节）。
+7. **非 packed 模式下，被剔除条目的 `means2d`、`ray_transforms`、`normals` 是未初始化的**（4.4 节）。
 8. **packed 模式下 `viewmats` 的梯度缺法向项**（8.4 节）。
 9. **`absgrad` 只作用于 `means2d`**，而 `means2d` 的梯度只来自低通项；`gradient_2dgs` 没有 `.absgrad`。
 10. **`K` 的 skew 被忽略**（4.2 节）。

@@ -268,6 +268,8 @@ def test_fully_fused_projection_packed_2dgs_backward_return_arity(monkeypatch):
         None,
         None,
         None,
+        torch.zeros(nnz, 2),
+        torch.zeros(nnz),
         torch.zeros(nnz, 3, 3),
         torch.zeros(nnz, 3),
     )
@@ -402,27 +404,6 @@ def test_projection_2dgs(test_data):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
-def test_projection_2dgs_culled_centers_are_zero(test_data):
-    from gsplat.cuda._wrapper import fully_fused_projection_2dgs
-
-    means = test_data["means"].clone()
-    means[0, 2] = -1.0  # behind the camera
-    radii, means2d, depths, _, _ = fully_fused_projection_2dgs(
-        means,
-        test_data["quats"],
-        test_data["scales"],
-        test_data["viewmats"],
-        test_data["Ks"],
-        test_data["width"],
-        test_data["height"],
-    )
-    culled = radii <= 0
-    assert culled.any() and (~culled).any()
-    assert (means2d[culled] == 0).all()
-    assert (depths[culled] == 0).all()
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
 @pytest.mark.parametrize("packed", [False, True])
 def test_projection_2dgs_ray_transforms_grad_is_total(test_data, packed: bool):
     """means2d and depths are functions of the ray transform M, so the gradient
@@ -462,6 +443,11 @@ def test_projection_2dgs_ray_transforms_grad_is_total(test_data, packed: bool):
     S_12 = (M[:, 1] * M[:, 2] * d).sum(-1)
     S_22 = (M[:, 2] * M[:, 2] * d).sum(-1)
     ref_means2d = torch.stack([S_02, S_12], dim=-1) / S_22[:, None]
+    # the forward values passed through must be these functions of M
+    torch.testing.assert_close(
+        means2d[visible].double(), ref_means2d.detach(), rtol=1e-5, atol=1e-3
+    )
+    torch.testing.assert_close(depths[visible].double(), M[:, 2, 2].detach())
     ref_loss = (
         (ref_means2d * v_means2d[visible].double()).sum()
         + (M[:, 2, 2] * v_depths[visible].double()).sum()

@@ -12,8 +12,8 @@ namespace gsplat {
 // Centre of the projected 1-sigma footprint of a surfel whose ray transform M
 // has rows M_u, M_v, M_w: (S_02, S_12) / S_22 with the dual conic
 // S = M diag(1, 1, -1) M^T; see fully_fused_projection_2dgs_fwd.cu. The
-// projection culls with it and surfel_centers_fwd_2dgs outputs it, so both use
-// the same value. Requires S_22 != 0.
+// projection kernels cull with it and output it as means2d; surfel_center_vjp
+// below is its VJP. Requires S_22 != 0.
 template <typename T>
 inline __device__ vec2<T>
 surfel_center(const vec3<T> M_u, const vec3<T> M_v, const vec3<T> M_w) {

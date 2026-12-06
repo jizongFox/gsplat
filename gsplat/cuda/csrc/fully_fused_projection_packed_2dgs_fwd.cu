@@ -43,6 +43,8 @@ __global__ void fully_fused_projection_packed_fwd_2dgs_kernel(
     int64_t *__restrict__ camera_ids,   // [nnz]
     int64_t *__restrict__ gaussian_ids, // [nnz]
     int32_t *__restrict__ radii,        // [nnz]
+    T *__restrict__ means2d,            // [nnz, 2]
+    T *__restrict__ depths,             // [nnz]
     T *__restrict__ ray_transforms,             // [nnz, 3, 3] row-major ray transform
     T *__restrict__ normals             // [nnz, 3]
 ) {
@@ -86,6 +88,7 @@ __global__ void fully_fused_projection_packed_fwd_2dgs_kernel(
         }
     }
 
+    vec2<T> mean2d;
     vec3<T> M_u, M_v, M_w; // rows of the ray transform
     T radius;
     vec3<T> normal;
@@ -122,9 +125,8 @@ __global__ void fully_fused_projection_packed_fwd_2dgs_kernel(
         if (S_22 == 0.0f)
             valid = false;
 
-        // ellipse center, used here only for culling; surfel_centers_fwd_2dgs
-        // outputs means2d and depths from the stored ray transform
-        const vec2<T> mean2d = surfel_center(M_u, M_v, M_w);
+        // ellipse center: (S_02, S_12) / S_22
+        mean2d = surfel_center(M_u, M_v, M_w);
         const vec3<T> f = (1 / S_22) * dual_conic_diag;
 
         // squared half width / height: mean2d^2 - (S_00, S_11) / S_22
@@ -178,6 +180,9 @@ __global__ void fully_fused_projection_packed_fwd_2dgs_kernel(
             camera_ids[thread_data] = row_idx;   // cid
             gaussian_ids[thread_data] = col_idx; // gid
             radii[thread_data] = (int32_t)ceil(radius);
+            means2d[thread_data * 2] = mean2d.x;
+            means2d[thread_data * 2 + 1] = mean2d.y;
+            depths[thread_data] = mean_c.z;
             ray_transforms[thread_data * 9] = M_u.x;
             ray_transforms[thread_data * 9 + 1] = M_u.y;
             ray_transforms[thread_data * 9 + 2] = M_u.z;
@@ -204,6 +209,8 @@ __global__ void fully_fused_projection_packed_fwd_2dgs_kernel(
 }
 
 std::tuple<
+    torch::Tensor,
+    torch::Tensor,
     torch::Tensor,
     torch::Tensor,
     torch::Tensor,
@@ -268,6 +275,8 @@ fully_fused_projection_packed_fwd_2dgs_tensor(
                 nullptr,
                 nullptr,
                 nullptr,
+                nullptr,
+                nullptr,
                 nullptr
             );
         block_accum = torch::cumsum(block_cnts, 0, torch::kInt32);
@@ -282,6 +291,8 @@ fully_fused_projection_packed_fwd_2dgs_tensor(
     torch::Tensor gaussian_ids = torch::empty({nnz}, opt.dtype(torch::kInt64));
     torch::Tensor radii =
         torch::empty({nnz}, means.options().dtype(torch::kInt32));
+    torch::Tensor means2d = torch::empty({nnz, 2}, means.options());
+    torch::Tensor depths = torch::zeros({nnz}, means.options());
     torch::Tensor ray_transforms = torch::empty({nnz, 3, 3}, means.options());
     torch::Tensor normals = torch::empty({nnz, 3}, means.options());
 
@@ -306,6 +317,8 @@ fully_fused_projection_packed_fwd_2dgs_tensor(
                 camera_ids.data_ptr<int64_t>(),
                 gaussian_ids.data_ptr<int64_t>(),
                 radii.data_ptr<int32_t>(),
+                means2d.data_ptr<float>(),
+                depths.data_ptr<float>(),
                 ray_transforms.data_ptr<float>(),
                 normals.data_ptr<float>()
             );
@@ -314,7 +327,14 @@ fully_fused_projection_packed_fwd_2dgs_tensor(
     }
 
     return std::make_tuple(
-        indptr, camera_ids, gaussian_ids, radii, ray_transforms, normals
+        indptr,
+        camera_ids,
+        gaussian_ids,
+        radii,
+        means2d,
+        depths,
+        ray_transforms,
+        normals
     );
 }
 

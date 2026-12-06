@@ -332,9 +332,12 @@ std::tuple<torch::Tensor, torch::Tensor> compute_relocation_tensor(
 );
 
 //====== 2DGS ======//
-// Returns radii, ray_transforms and normals; means2d and depths come from
-// surfel_centers_fwd_2dgs.
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor,
+    torch::Tensor>
 fully_fused_projection_fwd_2dgs_tensor(
     const torch::Tensor &means,    // [N, 3]
     const torch::Tensor &quats,    // [N, 4]
@@ -365,14 +368,6 @@ fully_fused_projection_bwd_2dgs_tensor(
     const torch::Tensor &v_normals,        // [C, N, 3]
     const torch::Tensor &v_ray_transforms, // [C, N, 3, 3], total dL/dM
     const bool viewmats_requires_grad
-);
-
-// Splat-centre outputs of the 2DGS projection, functions of the ray transform M:
-// means2d (centre of the projected footprint) and depths (camera z of the splat
-// centre), 0 where radii <= 0.
-std::tuple<torch::Tensor, torch::Tensor> surfel_centers_fwd_2dgs_tensor(
-    const torch::Tensor &radii,         // [C, N] or [nnz]
-    const torch::Tensor &ray_transforms // [C, N, 3, 3] or [nnz, 3, 3]
 );
 
 // dL/dM of the splat-centre outputs (means2d, depths) of the 2DGS projection.
@@ -474,9 +469,9 @@ rasterize_to_indices_in_range_2dgs_tensor(
     const torch::Tensor &flatten_ids   // [n_isects]
 );
 
-// Returns indptr, camera_ids, gaussian_ids, radii, ray_transforms and normals;
-// means2d and depths come from surfel_centers_fwd_2dgs.
 std::tuple<
+    torch::Tensor,
+    torch::Tensor,
     torch::Tensor,
     torch::Tensor,
     torch::Tensor,
