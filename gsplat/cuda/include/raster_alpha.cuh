@@ -5,21 +5,26 @@
 
 namespace gsplat {
 
-// Per-pixel blending rules of the 3DGS and 2DGS rasterizers. The forward,
-// backward and rasterize_to_indices_in_range kernels all read these constants,
-// so they make the same per-pixel decisions; the backward recomputes alpha
-// from the forward's last_ids and final T.
+// Per-pixel blending thresholds of the 3DGS and 2DGS rasterizers, and the 3DGS
+// per-pixel alpha (2DGS: surfel_alpha in raster_alpha_2dgs.cuh). A kernel that
+// replays the forward's blending must accept, clamp and stop exactly as the
+// forward does: the backward divides each accepted alpha back out of the
+// forward's final T, and rasterize_to_indices_in_range lists the pairs the
+// forward blends. The forward kernels call gaussian_alpha / surfel_alpha; the
+// backward and indices kernels repeat that arithmetic inline and must change
+// with it. The PyTorch references mirror MAX_ALPHA in _torch_impl.py, and the
+// Compact Box bound in isect_tiles.cu uses the 1 / 255 threshold too.
 
 // alpha is clamped to MAX_ALPHA
 constexpr float MAX_ALPHA = 0.999f;
 // a Gaussian is skipped at a pixel where alpha < ALPHA_THRESHOLD = 1 / 255;
-// subtile_fwd::subtile_mask tests opacity * ALPHA_THRESHOLD_INV >= 1
+// subtile_mask and subtile_mask_2dgs test opacity * ALPHA_THRESHOLD_INV >= 1
 constexpr float ALPHA_THRESHOLD_INV = 255.f;
 constexpr float ALPHA_THRESHOLD = 1.f / ALPHA_THRESHOLD_INV;
 // a pixel is done before the Gaussian that would bring T to or below this.
-// A float: no float lies strictly between float(1e-4) < 1e-4 and the next
-// float, so `next_T <= TRANSMITTANCE_THRESHOLD` decides exactly as the
-// comparison with the double 1e-4 did, without double-precision instructions.
+// A float on purpose: a double costs FP64 instructions per accepted Gaussian.
+// 1e-4f is the largest float <= 1e-4, so for a float next_T,
+// `next_T <= TRANSMITTANCE_THRESHOLD` holds exactly when next_T <= 1e-4.
 constexpr float TRANSMITTANCE_THRESHOLD = 1e-4f;
 
 // Alpha of a Gaussian (conic; mean and opacity in xy_opac) at the pixel centre

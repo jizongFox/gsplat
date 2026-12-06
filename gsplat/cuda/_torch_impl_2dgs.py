@@ -3,7 +3,7 @@ from typing import Optional, Tuple
 import torch
 from torch import Tensor
 
-from gsplat.cuda._torch_impl import _quat_scale_to_matrix
+from gsplat.cuda._torch_impl import MAX_ALPHA, _quat_scale_to_matrix
 
 
 def _fully_fused_projection_2dgs(
@@ -181,7 +181,7 @@ def accumulate_2dgs(
     sigmas = 0.5 * torch.minimum(sigmas_3d, sigmas_2d)  # [M]
 
     alphas = torch.clamp_max(
-        opacities[camera_ids, gaussian_ids] * torch.exp(-sigmas), 0.999
+        opacities[camera_ids, gaussian_ids] * torch.exp(-sigmas), MAX_ALPHA
     )
 
     indices = camera_ids * image_height * image_width + pixel_ids
