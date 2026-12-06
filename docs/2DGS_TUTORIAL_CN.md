@@ -30,7 +30,7 @@
 | 文件 | 内容 |
 |---|---|
 | `gsplat/rendering.py`：`rasterization_2dgs` | 入口，串起整个流程 |
-| `gsplat/cuda/_wrapper.py` | Python 封装和 autograd：`fully_fused_projection_2dgs`、`rasterize_to_pixels_2dgs`、`rasterize_to_indices_in_range_2dgs`、`projected_surfel_radii`；相机梯度 `_grad_K_2dgs_*`、`_v_viewmats_2dgs_*` |
+| `gsplat/cuda/_wrapper.py` | Python 封装和 autograd：`fully_fused_projection_2dgs`、`rasterize_to_pixels_2dgs`、`rasterize_to_indices_in_range_2dgs`、`projected_surfel_radii`；相机梯度 `_grad_K_2dgs`、`_v_viewmats_2dgs_unpacked` |
 | `gsplat/cuda/csrc/fully_fused_projection_2dgs_fwd.cu` | 投影前向（非 packed）：射线变换、`means2d`、`radii`、`depths`、法向 |
 | `gsplat/cuda/csrc/fully_fused_projection_packed_2dgs_fwd.cu` | 投影前向（packed） |
 | `gsplat/cuda/csrc/fully_fused_projection_2dgs_bwd.cu`、`fully_fused_projection_packed_2dgs_bwd.cu` | 投影反向 |
@@ -753,16 +753,16 @@ P_h = [[s_u t_u,  s_v t_v,  p_k],
 它把 `(u, v, 1)ᵀ` 映到 splat 点的世界系齐次坐标 `(P(u, v), 1)ᵀ`（第 3 节）。于是 `uv_to_cam = [R | t] · P_h`，`M = K · [R | t] · P_h`。下面的 `v_M` 指 8.3 节累加完成后的结果。
 
 - **viewmats**（`_v_viewmats_2dgs_unpacked`）：`v_[R | t] = Kᵀ · v_M · P_hᵀ`，再加上 CUDA 里直接算出的法向项（法向 `R t_w` 对 `R` 的梯度）。
-- **Ks**（`_grad_K_2dgs_*`）：记 `uv_to_cam[i]`、`v_M[i]` 为第 i 行。由 `uv_to_cam = K⁻¹ M`，`M` 的第 0 行是 `fx · uv_to_cam[0] + cx · uv_to_cam[2]`，第 1 行是 `fy · uv_to_cam[1] + cy · uv_to_cam[2]`，所以（`·` 是点积）
+- **Ks**（`_grad_K_2dgs`）：记 `uv_to_cam[i]`、`v_M[i]` 为第 i 行。由 `uv_to_cam = K⁻¹ M`，`M` 的第 0 行是 `fx · uv_to_cam[0] + cx · uv_to_cam[2]`，第 1 行是 `fy · uv_to_cam[1] + cy · uv_to_cam[2]`，所以（`·` 是点积）
 
   ```text
   v_fx = uv_to_cam[0] · v_M[0],        v_cx = uv_to_cam[2] · v_M[0]
   v_fy = uv_to_cam[1] · v_M[1],        v_cy = uv_to_cam[2] · v_M[1]
   ```
 
-  只对 `radii > 0` 的条目求和。具体实现由环境变量 `GSPLAT_GRAD_K_2DGS_IMPL` 选择：`reference`、`direct` 或 `visible_single_camera`（默认），测试保证它们和 `reference` 一致。
-- **packed 模式**用的不是 8.3 节累加后的 `v_M`，而是 `v_M_rast`，也没有法向项，所以相机梯度不完整（docstring 里有警告）。
-- 两种模式都会把相机梯度中的 NaN 和 Inf 置为 0。
+  只对 `radii > 0` 的条目求和：被剔除条目的 `ray_transforms` 未初始化（4.4 节），先置 0 再参与计算。和前向一样，`K` 只取 `fx`、`fy`、`cx`、`cy`，所以 `uv_to_cam[0] = (M[0] - cx · M[2]) / fx`、`uv_to_cam[1] = (M[1] - cy · M[2]) / fy`、`uv_to_cam[2] = M[2]`；`Ks` 其余元素的梯度为 0。viewmats 的 `Kᵀ` 也按这四个值构造。
+- **packed 模式**只有光栅器传来的 `v_M_rast`，没有 8.3 节的 `means2d`、深度和法向项，所以不支持相机梯度：`viewmats` 或 `Ks` 需要梯度时，反向会抛出 `NotImplementedError`。
+- 非 packed 模式会把相机梯度中的 NaN 和 Inf 置为 0。
 
 ---
 
@@ -829,7 +829,7 @@ P_h = [[s_u t_u,  s_v t_v,  p_k],
 5. **`"RGB+D"`、`"RGB+ED"` 目前必须传 `backgrounds`**：`rendering.py` 里直接执行 `torch.cat((backgrounds, ...))`，`backgrounds=None` 时会报 `TypeError`。
 6. **中位深度和 distortion 读的是最后一个颜色通道**：只在深度模式下有意义。另外，如果 `D + 1` 不是支持的通道数（1、2、3、4、8、16、…、512），`rasterize_to_pixels_2dgs` 会在深度通道**之后**补上未初始化的通道（`torch.empty`），这时“最后一个通道”就不再是深度。
 7. **非 packed 模式下，被剔除条目的 `means2d`、`ray_transforms`、`normals` 是未初始化的**（4.4 节）。
-8. **packed 模式下相机梯度不完整**（8.4 节）。
+8. **packed 模式下不支持相机梯度**，需要时反向会报错（8.4 节）。
 9. **`absgrad` 只作用于 `means2d`**，而 `means2d` 的梯度只来自低通项；`gradient_2dgs` 没有 `.absgrad`。
 10. **`K` 的 skew 被忽略**（4.2 节）。
 11. **梯度不能逐位复现**（`atomicAdd`，8.1 节）。

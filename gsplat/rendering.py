@@ -140,13 +140,6 @@ def rasterization(
         `AbsGS: Recovering Fine Details for 3D Gaussian Splatting <https://arxiv.org/abs/2404.10484>`_,
         which is shown to be more effective for splitting Gaussians during training.
 
-    .. warning::
-        Gradients with respect to camera intrinsics `Ks` are partial. They match
-        the projection helper behavior for packed and unpacked modes, but only
-        include the projected-mean VJP with pinhole-style `fx`, `fy`, `cx`, and
-        `cy` terms. Covariance, conic, and compensation contributions are not
-        included, and `ortho`/`fisheye` reuse the same partial intrinsic gradient.
-
     Args:
         means: The 3D centers of the Gaussians. [N, 3]
         quats: The quaternions of the Gaussians (wxyz convension). It's not required to be normalized. [N, 4]
@@ -154,7 +147,8 @@ def rasterization(
         opacities: The opacities of the Gaussians. [N]
         colors: The colors of the Gaussians. [(C,) N, D] or [(C,) N, K, 3] for SH coefficients.
         viewmats: The world-to-cam transformation of the cameras. [C, 4, 4]
-        Ks: The camera intrinsics. [C, 3, 3]
+        Ks: The camera intrinsics. [C, 3, 3]. Only `fx`, `fy`, `cx` and `cy` are used,
+            so the other entries receive zero gradient.
         width: The width of the image.
         height: The height of the image.
         near_plane: The near plane for clipping. Default is 0.01.
@@ -1080,11 +1074,10 @@ def rasterization_2dgs(
     This function supports a handful of features, similar to the :func:`rasterization` function.
 
     .. warning::
-        With `packed=True`, gradients with respect to camera intrinsics `Ks` and
-        camera transforms `viewmats` are partial and use only direct
-        `ray_transforms` VJPs. With `packed=False`, camera gradients include the
-        CUDA-accumulated `ray_transforms` VJP and the direct normal-to-viewmat
-        rotation term.
+        Gradients with respect to camera transforms `viewmats` and intrinsics `Ks`
+        need `packed=False`: with `packed=True` the backward raises if either
+        requires grad. Only `fx`, `fy`, `cx` and `cy` of `Ks` are used, so the
+        other entries receive zero gradient.
 
     Args:
         means: The 3D centers of the Gaussians. [N, 3]

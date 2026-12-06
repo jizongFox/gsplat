@@ -352,6 +352,8 @@ class Runner:
         if cfg.pose_noise > 0.0:
             self.pose_perturb = CameraOptModule(len(self.trainset)).to(self.device)
             self.pose_perturb.random_init(cfg.pose_noise)
+            # fixed noise: no optimizer steps it, so it needs no gradient
+            self.pose_perturb.requires_grad_(False)
 
         self.app_optimizers = []
         if cfg.app_opt:

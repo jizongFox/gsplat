@@ -51,7 +51,11 @@ inline __device__ void ortho_proj_vjp(
     const vec2<T> v_mean2d,
     // grad inputs
     vec3<T> &v_mean3d,
-    mat3<T> &v_cov3d
+    mat3<T> &v_cov3d,
+    T &v_fx,
+    T &v_fy,
+    T &v_cx,
+    T &v_cy
 ) {
     T x = mean3d[0], y = mean3d[1], z = mean3d[2];
 
@@ -74,6 +78,14 @@ inline __device__ void ortho_proj_vjp(
     // df/dy = fy * df/dpixy
     // df/dz = 0
     v_mean3d += vec3<T>(fx * v_mean2d[0], fy * v_mean2d[1], 0.f);
+
+    // mean2d = (fx * x + cx, fy * y + cy) and J = [[fx, 0, 0], [0, fy, 0]]
+    mat3x2<T> v_J = v_cov2d * J * glm::transpose(cov3d) +
+                    glm::transpose(v_cov2d) * J * cov3d;
+    v_fx += x * v_mean2d[0] + v_J[0][0];
+    v_fy += y * v_mean2d[1] + v_J[1][1];
+    v_cx += v_mean2d[0];
+    v_cy += v_mean2d[1];
 }
 
 template <typename T>
@@ -134,7 +146,11 @@ inline __device__ void persp_proj_vjp(
     const vec2<T> v_mean2d,
     // grad inputs
     vec3<T> &v_mean3d,
-    mat3<T> &v_cov3d
+    mat3<T> &v_cov3d,
+    T &v_fx,
+    T &v_fy,
+    T &v_cx,
+    T &v_cy
 ) {
     T x = mean3d[0], y = mean3d[1], z = mean3d[2];
 
@@ -182,16 +198,29 @@ inline __device__ void persp_proj_vjp(
     mat3x2<T> v_J = v_cov2d * J * glm::transpose(cov3d) +
                     glm::transpose(v_cov2d) * J * cov3d;
 
+    // mean2d = (fx * x * rz + cx, fy * y * rz + cy); J[0][0] = fx * rz and
+    // J[2][0] = -fx * tx * rz2 with tx = z * clamp(x * rz, -lim_x_neg, lim_x_pos).
+    // Unclamped, J[2][0] = -fx * x * rz2. Clamped, fx * tx is (1.15 W - cx) * z or
+    // -(cx + 0.15 W) * z, so J[2][0] depends on cx instead of fx. Same for y.
+    v_fx += x * rz * v_mean2d[0] + rz * v_J[0][0];
+    v_fy += y * rz * v_mean2d[1] + rz * v_J[1][1];
+    v_cx += v_mean2d[0];
+    v_cy += v_mean2d[1];
+
     // fov clipping
     if (x * rz <= lim_x_pos && x * rz >= -lim_x_neg) {
         v_mean3d.x += -fx * rz2 * v_J[2][0];
+        v_fx += -x * rz2 * v_J[2][0];
     } else {
         v_mean3d.z += -fx * rz3 * v_J[2][0] * tx;
+        v_cx += rz * v_J[2][0];
     }
     if (y * rz <= lim_y_pos && y * rz >= -lim_y_neg) {
         v_mean3d.y += -fy * rz2 * v_J[2][1];
+        v_fy += -y * rz2 * v_J[2][1];
     } else {
         v_mean3d.z += -fy * rz3 * v_J[2][1] * ty;
+        v_cy += rz * v_J[2][1];
     }
     v_mean3d.z += -fx * rz2 * v_J[0][0] - fy * rz2 * v_J[1][1] +
                   2.f * fx * tx * rz3 * v_J[2][0] +
@@ -256,7 +285,11 @@ inline __device__ void fisheye_proj_vjp(
     const vec2<T> v_mean2d,
     // grad inputs
     vec3<T> &v_mean3d,
-    mat3<T> &v_cov3d
+    mat3<T> &v_cov3d,
+    T &v_fx,
+    T &v_fy,
+    T &v_cx,
+    T &v_cy
 ) {
     T x = mean3d[0], y = mean3d[1], z = mean3d[2];
 
@@ -292,6 +325,16 @@ inline __device__ void fisheye_proj_vjp(
 
     mat3x2<T> v_J = v_cov2d * J * glm::transpose(cov3d) +
                     glm::transpose(v_cov2d) * J * cov3d;
+
+    // mean2d = (fx * x * theta / len_xy + cx, fy * y * theta / len_xy + cy), and
+    // the first (second) row of J is fx (fy) times a function of the mean.
+    v_fx += x * theta / len_xy * v_mean2d[0] +
+            (J[0][0] * v_J[0][0] + J[1][0] * v_J[1][0] + J[2][0] * v_J[2][0]) / fx;
+    v_fy += y * theta / len_xy * v_mean2d[1] +
+            (J[0][1] * v_J[0][1] + J[1][1] * v_J[1][1] + J[2][1] * v_J[2][1]) / fy;
+    v_cx += v_mean2d[0];
+    v_cy += v_mean2d[1];
+
     T l4 = x2y2z2 * x2y2z2;
 
     T E = -l4 * x2y2 * theta + x2y2z2 * x2y2 * len_xy * z;

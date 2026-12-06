@@ -18,136 +18,12 @@ from gsplat._helper import load_test_data
 device = torch.device("cuda:0")
 
 
-def test_grad_K_direct_matches_reference():
-    from gsplat.cuda._wrapper import _grad_K_direct, _grad_K_reference
-
-    torch.manual_seed(42)
-    C, N = 2, 7
-    width, height = 320, 240
-    means = torch.randn(N, 3)
-    viewmats = torch.eye(4).repeat(C, 1, 1)
-    viewmats[:, :3, :3] += torch.randn(C, 3, 3) * 0.01
-    viewmats[:, :3, 3] = torch.randn(C, 3)
-    v_means2d = torch.randn(C, N, 2)
-
-    grad_K = _grad_K_direct(
-        means=means,
-        viewmats=viewmats,
-        v_means2d=v_means2d,
-        width=width,
-        height=height,
-    )
-    expected = _grad_K_reference(
-        means=means,
-        viewmats=viewmats,
-        v_means2d=v_means2d,
-        width=width,
-        height=height,
-    )
-
-    torch.testing.assert_close(grad_K, expected)
-
-
-def test_grad_K_packed_direct_avoids_tensor_bool_accumulation(monkeypatch):
-    from gsplat.cuda._wrapper import _grad_K_packed_direct
-
-    torch.manual_seed(42)
-    C, N = 3, 7
-    width, height = 320, 240
-    camera_ids = torch.tensor([0, 2, 1, 2, 0, 1], dtype=torch.int64)
-    gaussian_ids = torch.tensor([0, 1, 2, 3, 4, 5], dtype=torch.int64)
-    means = torch.randn(N, 3)
-    viewmats = torch.eye(4).repeat(C, 1, 1)
-    viewmats[:, :3, :3] += torch.randn(C, 3, 3) * 0.01
-    viewmats[:, :3, 3] = torch.randn(C, 3)
-    v_means2d = torch.randn(camera_ids.shape[0], 2)
-
-    def _forbid_tensor_bool(_tensor):
-        raise AssertionError("packed accumulation should not convert tensors to bool")
-
-    monkeypatch.setattr(torch.Tensor, "__bool__", _forbid_tensor_bool)
-
-    grad_K = _grad_K_packed_direct(
-        means=means,
-        viewmats=viewmats,
-        camera_ids=camera_ids,
-        gaussian_ids=gaussian_ids,
-        v_means2d=v_means2d,
-        width=width,
-        height=height,
-    )
-
-    assert grad_K.shape == (C, 3, 3)
-
-
-def test_grad_K_visible_single_camera_matches_reference_for_masked_gradients():
-    from gsplat.cuda._wrapper import _grad_K_reference, _grad_K_visible_single_camera
-
-    torch.manual_seed(42)
-    C, N = 1, 8
-    width, height = 640, 480
-    means = torch.randn(N, 3)
-    viewmats = torch.eye(4).repeat(C, 1, 1)
-    viewmats[:, :3, 3] = torch.tensor([[0.1, -0.2, 2.0]])
-    radii = torch.tensor([[1, 0, 2, 0, 3, 4, 0, 5]], dtype=torch.int32)
-    v_means2d = torch.randn(C, N, 2)
-    v_means2d = v_means2d * (radii > 0).unsqueeze(-1)
-
-    grad_K = _grad_K_visible_single_camera(
-        means=means,
-        viewmats=viewmats,
-        v_means2d=v_means2d,
-        radii=radii,
-        width=width,
-        height=height,
-    )
-    expected = _grad_K_reference(
-        means=means,
-        viewmats=viewmats,
-        v_means2d=v_means2d,
-        width=width,
-        height=height,
-    )
-
-    torch.testing.assert_close(grad_K, expected)
-
-
-def test_grad_K_dispatcher_uses_requested_implementation(monkeypatch):
-    from gsplat.cuda._wrapper import _grad_K_from_env, _grad_K_visible_single_camera
-
-    torch.manual_seed(42)
-    C, N = 1, 6
-    width, height = 800, 600
-    means = torch.randn(N, 3)
-    viewmats = torch.eye(4).repeat(C, 1, 1)
-    radii = torch.tensor([[1, 0, 1, 1, 0, 1]], dtype=torch.int32)
-    v_means2d = torch.randn(C, N, 2)
-    v_means2d = v_means2d * (radii > 0).unsqueeze(-1)
-    monkeypatch.setenv("GSPLAT_GRAD_K_IMPL", "visible_single_camera")
-
-    grad_K = _grad_K_from_env(
-        means=means,
-        viewmats=viewmats,
-        v_means2d=v_means2d,
-        radii=radii,
-        width=width,
-        height=height,
-    )
-    expected = _grad_K_visible_single_camera(
-        means=means,
-        viewmats=viewmats,
-        v_means2d=v_means2d,
-        radii=radii,
-        width=width,
-        height=height,
-    )
-
-    torch.testing.assert_close(grad_K, expected)
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
 @pytest.fixture
 def test_data():
+    # Seed first: load_test_data draws random scales and quaternions, which
+    # would otherwise depend on the tests that ran before.
+    torch.manual_seed(42)
     (
         means,
         quats,
@@ -404,6 +280,164 @@ def test_projection(
     torch.testing.assert_close(v_quats, _v_quats, rtol=2e-1, atol=2e-2)
     torch.testing.assert_close(v_scales, _v_scales, rtol=1e-1, atol=2e-1)
     torch.testing.assert_close(v_means, _v_means, rtol=1e-2, atol=6e-2)
+
+
+def _check_Ks_grad(
+    means,
+    quats,
+    scales,
+    viewmats,
+    Ks,
+    width,
+    height,
+    packed,
+    calc_compensations,
+    camera_model,
+):
+    """Compares the intrinsics gradient of each projected output with autograd
+    through the PyTorch projection, on the Gaussians both implementations project."""
+    from gsplat.cuda._torch_impl import _fully_fused_projection
+    from gsplat.cuda._wrapper import fully_fused_projection, quat_scale_to_covar_preci
+
+    Ks = Ks.clone().requires_grad_(True)
+    projected = fully_fused_projection(
+        means,
+        None,
+        quats,
+        scales,
+        viewmats,
+        Ks,
+        width,
+        height,
+        packed=packed,
+        calc_compensations=calc_compensations,
+        camera_model=camera_model,
+    )
+    if packed:
+        camera_ids, gaussian_ids, _, means2d, _, conics, compensations = projected
+        ids = (camera_ids, gaussian_ids)
+    else:
+        radii, means2d, _, conics, compensations = projected
+        ids = torch.nonzero(radii > 0, as_tuple=True)
+        means2d, conics = means2d[ids], conics[ids]
+        if calc_compensations:
+            compensations = compensations[ids]
+
+    covars, _ = quat_scale_to_covar_preci(quats, scales, triu=False)  # [N, 3, 3]
+    _radii, _means2d, _, _conics, _compensations = _fully_fused_projection(
+        means,
+        covars,
+        viewmats,
+        Ks,
+        width,
+        height,
+        calc_compensations=calc_compensations,
+        camera_model=camera_model,
+        camera_params={},
+    )
+
+    # The projection reads fx, fy, cx and cy only. The PyTorch pinhole projection
+    # also differentiates the skew entries, which the CUDA projection ignores.
+    used = torch.zeros(3, 3, dtype=torch.bool, device=device)
+    used[0, 0] = used[1, 1] = used[0, 2] = used[1, 2] = True
+
+    # Keep the Gaussians that both implementations project. (Masking the others
+    # with zero cotangents is not enough: 0 * inf is nan in the reference.)
+    both = _radii[ids] > 0
+    ids = tuple(i[both] for i in ids)
+    # Check each output on its own: random cotangents leave the conic and
+    # compensation terms orders of magnitude below the mean term.
+    outputs = {
+        "means2d": (means2d[both], _means2d[ids]),
+        "conics": (conics[both], _conics[ids]),
+    }
+    if calc_compensations:
+        outputs["compensations"] = (compensations[both], _compensations[ids])
+    for name, (out, _out) in outputs.items():
+        v_out = torch.randn_like(out)
+        (v_Ks,) = torch.autograd.grad((out * v_out).sum(), Ks, retain_graph=True)
+        (_v_Ks,) = torch.autograd.grad((_out * v_out).sum(), Ks, retain_graph=True)
+        torch.testing.assert_close(
+            v_Ks[:, used],
+            _v_Ks[:, used],
+            rtol=1e-3,
+            atol=1e-3 * float(_v_Ks[:, used].abs().max()),
+            msg=name,
+        )
+        assert (v_Ks[:, ~used] == 0).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("calc_compensations", [False, True])
+@pytest.mark.parametrize("camera_model", ["pinhole", "ortho", "fisheye"])
+def test_projection_Ks_grad(
+    test_data,
+    packed: bool,
+    calc_compensations: bool,
+    camera_model: Literal["pinhole", "ortho", "fisheye"],
+):
+    """fx, fy, cx and cy move the projected means and scale the projected
+    covariances, hence the conics and compensations."""
+    torch.manual_seed(42)
+    _check_Ks_grad(
+        test_data["means"],
+        test_data["quats"],
+        test_data["scales"],
+        test_data["viewmats"],
+        test_data["Ks"],
+        test_data["width"],
+        test_data["height"],
+        packed,
+        calc_compensations,
+        camera_model,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("packed", [False, True])
+def test_projection_Ks_grad_clamped_pinhole_jacobian(packed: bool):
+    """Large Gaussians centred outside the image reach it through the clamped
+    pinhole Jacobian, whose x-z (y-z) entry depends on cx (cy) instead of fx (fy)."""
+    from gsplat.cuda._wrapper import fully_fused_projection
+
+    torch.manual_seed(0)
+    N, width, height = 256, 64, 48
+    means = torch.rand(N, 3, device=device) * 2 - 1
+    means *= torch.tensor([2.0, 1.5, 0.75], device=device)
+    means[:, 2] += 2.25  # z in [1.5, 3]
+    quats = torch.randn(N, 4, device=device)
+    scales = torch.rand(N, 3, device=device) * 0.3 + 0.1
+    viewmats = torch.eye(4, device=device)[None]
+    Ks = torch.tensor(
+        [[[100.0, 0.0, 30.0], [0.0, 90.0, 26.0], [0.0, 0.0, 1.0]]], device=device
+    )
+
+    # the clamp limits of the pinhole Jacobian, in x / z and y / z
+    fx, fy, cx, cy = 100.0, 90.0, 30.0, 26.0
+    x_clamped = (means[:, 0] / means[:, 2] > (1.15 * width - cx) / fx) | (
+        means[:, 0] / means[:, 2] < -(cx + 0.15 * width) / fx
+    )
+    y_clamped = (means[:, 1] / means[:, 2] > (1.15 * height - cy) / fy) | (
+        means[:, 1] / means[:, 2] < -(cy + 0.15 * height) / fy
+    )
+    radii, *_ = fully_fused_projection(
+        means, None, quats, scales, viewmats, Ks, width, height
+    )
+    assert (x_clamped & (radii[0] > 0)).any() and (y_clamped & (radii[0] > 0)).any()
+
+    _check_Ks_grad(
+        means,
+        quats,
+        scales,
+        viewmats,
+        Ks,
+        width,
+        height,
+        packed,
+        calc_compensations=True,
+        camera_model="pinhole",
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
