@@ -26,6 +26,12 @@ from .distributed import (
 from .utils import depth_to_normal, get_projection_matrix
 
 
+def _sh_to_colors(sh_degree: int, dirs: Tensor, shs: Tensor, masks: Tensor) -> Tensor:
+    """Colors of the SH coefficients `shs` along `dirs`, offset by 0.5 as Inria's
+    CUDA backend does, but without its clamp at zero."""
+    return spherical_harmonics(sh_degree, dirs, shs, masks=masks) + 0.5
+
+
 def rasterization(
     means: Tensor,  # [N, 3]
     quats: Tensor,  # [N, 4]
@@ -169,7 +175,7 @@ def rasterization(
             number of bands. If set, the `colors` should be [(C,) N, K, 3] SH coefficients,
             else the `colors` should [(C,) N, D] post-activation color values. Default is None.
         packed: Whether to use packed mode which is more memory efficient but might or
-            might not be as fast. Default is True.
+            might not be as fast. Default is False.
         tile_size: The size of the tiles for rasterization. Default is 16.
             (Note: other values are not tested)
         compact_box: Enable Compact Box tile pruning based on projected Gaussian
@@ -405,7 +411,7 @@ def rasterization(
             else:
                 # Turn [C, N, K, 3] into [nnz, 3]
                 shs = colors[camera_ids, gaussian_ids, :, :]  # [nnz, K, 3]
-            colors = spherical_harmonics(sh_degree, dirs, shs, masks=masks)  # [nnz, 3]
+            colors = _sh_to_colors(sh_degree, dirs, shs, masks)  # [nnz, 3]
         else:
             dirs = means[None, :, :] - camtoworlds[:, None, :3, 3]  # [C, N, 3]
             masks = radii > 0  # [C, N]
@@ -415,9 +421,7 @@ def rasterization(
             else:
                 # colors is already [C, N, K, 3]
                 shs = colors
-            colors = spherical_harmonics(sh_degree, dirs, shs, masks=masks)  # [C, N, 3]
-        # make it apple-to-apple with Inria's CUDA Backend.
-        colors = colors + 0.5
+            colors = _sh_to_colors(sh_degree, dirs, shs, masks)  # [C, N, 3]
 
     # If in distributed mode, we need to scatter the GSs to the destination ranks, based
     # on which cameras they are visible to, which we already figured out in the projection
@@ -751,9 +755,7 @@ def _rasterization(
         else:
             # colors is already [C, N, K, 3]
             shs = colors
-        colors = spherical_harmonics(sh_degree, dirs, shs, masks=masks)  # [C, N, 3]
-        # make it apple-to-apple with Inria's CUDA Backend.
-        colors = torch.clamp_min(colors + 0.5, 0.0)
+        colors = _sh_to_colors(sh_degree, dirs, shs, masks)  # [C, N, 3]
 
     # Rasterize to pixels
     if render_mode in ["RGB+D", "RGB+ED"]:
@@ -1323,11 +1325,9 @@ def rasterization_2dgs(
             dirs = means[gaussian_ids, :] - camtoworlds[camera_ids, :3, 3]
         else:
             dirs = means[None, :, :] - camtoworlds[:, None, :3, 3]
-        colors = spherical_harmonics(
-            sh_degree, dirs, colors, masks=radii > 0
+        colors = _sh_to_colors(
+            sh_degree, dirs, colors, radii > 0
         )  # [nnz, D] or [C, N, 3]
-        # make it apple-to-apple with Inria's CUDA Backend.
-        colors = colors + 0.5
 
     # Rasterize to pixels
     if render_mode in ["RGB+D", "RGB+ED"]:
