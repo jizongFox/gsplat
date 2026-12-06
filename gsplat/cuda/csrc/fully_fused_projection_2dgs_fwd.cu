@@ -40,8 +40,6 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
     const T radius_clip,             // Radius clipping threshold (through away small primitives)
     // outputs
     int32_t *__restrict__ radii, // [C, N]   The maximum radius of the projected Gaussians in pixel unit. Int32 tensor of shape [C, N].
-    T *__restrict__ means2d,     // [C, N, 2] 2D means of the projected Gaussians.
-    T *__restrict__ depths,      // [C, N] The z-depth of the projected Gaussians.
     T *__restrict__ ray_transforms,      // [C, N, 3, 3] Row-major ray transform (equation (9) in paper, 3x3 form):
                                          //   [K R s_u t_u | K R s_v t_v | K (R p_k + t)]
                                          //   maps splat (u, v, 1) to pixel (x * z, y * z, z); rows are M_u, M_v, M_w
@@ -201,9 +199,10 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
     // ellipse center = midpoint of the tangents: (a_1 + a_2) / 2 = S_02 / S_22 (Vieta).
     // This is the center of the projected 1-sigma ellipse, not the projection of the
     // splat center (K (R p_k + t) divided by its z); the two agree only when the
-    // splat faces the camera.
+    // splat faces the camera. Only culling uses it here; surfel_centers_fwd_2dgs
+    // outputs means2d (and depths = M_w.z = mean_c.z) from the stored ray transform.
+    const vec2<T> mean2d = surfel_center(M_u, M_v, M_w);
     const vec3<T> f = (1 / S_22) * dual_conic_diag;
-    const vec2<T> mean2d = vec2<T>(sum(f * M_u * M_w), sum(f * M_v * M_w));
 
     // squared half width: ((a_1 - a_2) / 2)^2 = mean2d.x^2 - a_1 a_2
     //                                         = mean2d.x^2 - S_00 / S_22 (same for y with S_11)
@@ -236,9 +235,6 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
 
     // write to outputs
     radii[idx] = (int32_t)ceil(radius);
-    means2d[idx * 2] = mean2d.x;
-    means2d[idx * 2 + 1] = mean2d.y;
-    depths[idx] = mean_c.z;
 
     // row major storing of the ray transform
     ray_transforms[idx * 9] = M_u.x;
@@ -257,12 +253,7 @@ __global__ void fully_fused_projection_fwd_2dgs_kernel(
     normals[idx * 3 + 2] = normal.z;
 }
 
-std::tuple<
-    torch::Tensor,
-    torch::Tensor,
-    torch::Tensor,
-    torch::Tensor,
-    torch::Tensor>
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
 fully_fused_projection_fwd_2dgs_tensor(
     const torch::Tensor &means,    // [N, 3]
     const torch::Tensor &quats,    // [N, 4]
@@ -289,8 +280,6 @@ fully_fused_projection_fwd_2dgs_tensor(
 
     torch::Tensor radii =
         torch::empty({C, N}, means.options().dtype(torch::kInt32));
-    torch::Tensor means2d = torch::empty({C, N, 2}, means.options());
-    torch::Tensor depths = torch::zeros({C, N}, means.options());
     torch::Tensor ray_transforms = torch::empty({C, N, 3, 3}, means.options());
     torch::Tensor normals = torch::empty({C, N, 3}, means.options());
 
@@ -313,13 +302,82 @@ fully_fused_projection_fwd_2dgs_tensor(
                 far_plane,
                 radius_clip,
                 radii.data_ptr<int32_t>(),
-                means2d.data_ptr<float>(),
-                depths.data_ptr<float>(),
                 ray_transforms.data_ptr<float>(),
                 normals.data_ptr<float>()
             );
     }
-    return std::make_tuple(radii, means2d, depths, ray_transforms, normals);
+    return std::make_tuple(radii, ray_transforms, normals);
+}
+
+/****************************************************************************
+ * Splat-centre outputs of the 2DGS projection, forward
+ ****************************************************************************/
+
+// means2d and depths from the ray transform M: the centre of the projected
+// footprint (surfel_center) and the camera z of the splat centre, M_w.z (K's
+// last row is (0, 0, 1)). Rows are [C * N] (unpacked) or [nnz] (packed); culled
+// rows (radii <= 0, M never written) get 0.
+template <typename T>
+__global__ void surfel_centers_fwd_2dgs_kernel(
+    const uint32_t n_rows,
+    const int32_t *__restrict__ radii,    // [n_rows]
+    const T *__restrict__ ray_transforms, // [n_rows, 3, 3]
+    T *__restrict__ means2d,              // [n_rows, 2]
+    T *__restrict__ depths                // [n_rows]
+) {
+    const uint32_t idx = cg::this_grid().thread_rank();
+    if (idx >= n_rows) {
+        return;
+    }
+    if (radii[idx] <= 0) {
+        means2d[idx * 2] = 0;
+        means2d[idx * 2 + 1] = 0;
+        depths[idx] = 0;
+        return;
+    }
+    ray_transforms += idx * 9;
+    const vec3<T> M_u = glm::make_vec3(ray_transforms);
+    const vec3<T> M_v = glm::make_vec3(ray_transforms + 3);
+    const vec3<T> M_w = glm::make_vec3(ray_transforms + 6);
+    const vec2<T> mean2d = surfel_center(M_u, M_v, M_w);
+    means2d[idx * 2] = mean2d.x;
+    means2d[idx * 2 + 1] = mean2d.y;
+    depths[idx] = M_w.z;
+}
+
+std::tuple<torch::Tensor, torch::Tensor> surfel_centers_fwd_2dgs_tensor(
+    const torch::Tensor &radii,         // [C, N] or [nnz]
+    const torch::Tensor &ray_transforms // [C, N, 3, 3] or [nnz, 3, 3]
+) {
+    GSPLAT_DEVICE_GUARD(ray_transforms);
+    GSPLAT_CHECK_INPUT(radii);
+    GSPLAT_CHECK_INPUT(ray_transforms);
+    TORCH_CHECK(
+        ray_transforms.dim() == radii.dim() + 2 &&
+            ray_transforms.sizes().slice(0, radii.dim()) == radii.sizes() &&
+            ray_transforms.size(-2) == 3 && ray_transforms.size(-1) == 3,
+        "ray_transforms must hold a 3x3 matrix per entry of radii"
+    );
+    const uint32_t n_rows = radii.numel();
+    std::vector<int64_t> means2d_shape = radii.sizes().vec();
+    means2d_shape.push_back(2);
+    torch::Tensor means2d = torch::empty(means2d_shape, ray_transforms.options());
+    torch::Tensor depths = torch::empty(radii.sizes(), ray_transforms.options());
+    if (n_rows) {
+        at::cuda::CUDAStream stream = at::cuda::getCurrentCUDAStream();
+        surfel_centers_fwd_2dgs_kernel<float>
+            <<<(n_rows + GSPLAT_N_THREADS - 1) / GSPLAT_N_THREADS,
+               GSPLAT_N_THREADS,
+               0,
+               stream>>>(
+                n_rows,
+                radii.data_ptr<int32_t>(),
+                ray_transforms.data_ptr<float>(),
+                means2d.data_ptr<float>(),
+                depths.data_ptr<float>()
+            );
+    }
+    return std::make_tuple(means2d, depths);
 }
 
 } // namespace gsplat

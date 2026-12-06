@@ -268,8 +268,6 @@ def test_fully_fused_projection_packed_2dgs_backward_return_arity(monkeypatch):
         None,
         None,
         None,
-        torch.zeros(nnz, 2),
-        torch.zeros(nnz),
         torch.zeros(nnz, 3, 3),
         torch.zeros(nnz, 3),
     )
@@ -401,6 +399,27 @@ def test_projection_2dgs(test_data):
         v_scales[..., :2], _v_scales[..., :2], rtol=1e-1, atol=2e-1
     )
     torch.testing.assert_close(v_means, _v_means, rtol=1e-2, atol=6e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+def test_projection_2dgs_culled_centers_are_zero(test_data):
+    from gsplat.cuda._wrapper import fully_fused_projection_2dgs
+
+    means = test_data["means"].clone()
+    means[0, 2] = -1.0  # behind the camera
+    radii, means2d, depths, _, _ = fully_fused_projection_2dgs(
+        means,
+        test_data["quats"],
+        test_data["scales"],
+        test_data["viewmats"],
+        test_data["Ks"],
+        test_data["width"],
+        test_data["height"],
+    )
+    culled = radii <= 0
+    assert culled.any() and (~culled).any()
+    assert (means2d[culled] == 0).all()
+    assert (depths[culled] == 0).all()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
