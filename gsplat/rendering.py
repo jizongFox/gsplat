@@ -1122,7 +1122,8 @@ def rasterization_2dgs(
         compact_box_impl: Compact Box implementation. "rect_min" uses
             per-tile rectangle minimum testing while "sweep" uses slice-based
             span traversal for lower overhead. Default is "sweep".
-        backgrounds: The background colors. [C, D]. Default is None.
+        backgrounds: The background colors. [C, D]. Default is None, a zero
+            background.
         render_mode: The rendering mode. Supported modes are "RGB", "D", "ED", "RGB+D",
             and "RGB+ED". "D" accumulates weighted depths and "ED" divides that
             accumulation by the rendered alpha. Default is "RGB".
@@ -1310,9 +1311,12 @@ def rasterization_2dgs(
     # Rasterize to pixels
     if render_mode in ["RGB+D", "RGB+ED"]:
         colors = torch.cat((colors, depths[..., None]), dim=-1)
-        backgrounds = torch.cat(
-            (backgrounds, torch.zeros((C, 1), device="cuda", dtype=torch.float)), dim=-1
-        ).contiguous()
+        # None stays None: the rasterizer treats it as a zero background
+        if backgrounds is not None:
+            backgrounds = torch.cat(
+                (backgrounds, torch.zeros((C, 1), device="cuda", dtype=torch.float)),
+                dim=-1,
+            ).contiguous()
     elif render_mode in ["D", "ED"]:
         colors = depths[..., None]
         backgrounds = torch.zeros((C, 1), device="cuda", dtype=torch.float).contiguous()

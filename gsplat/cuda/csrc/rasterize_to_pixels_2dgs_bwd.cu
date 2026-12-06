@@ -2,6 +2,7 @@
 #include "helpers.cuh"
 #include "types.cuh"
 #include "2dgs.cuh"
+#include "raster_alpha_2dgs.cuh"
 #include <cooperative_groups.h>
 #include <cub/cub.cuh>
 #include <cuda_runtime.h>
@@ -187,8 +188,11 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
     S accum_d_buffer, accum_w_buffer, distort_buffer;
     if (v_render_distort != nullptr) {
         v_distort = v_render_distort[pix_id];
-        // last channel of render_colors is accumulated depth
+        // Distortion uses the blended depths, excluding the background.
         accum_d_buffer = render_colors[pix_id * COLOR_DIM + COLOR_DIM - 1];
+        if (backgrounds != nullptr) {
+            accum_d_buffer -= T_final * backgrounds[COLOR_DIM - 1];
+        }
         accum_d = accum_d_buffer;
         accum_w_buffer = render_alphas[pix_id];
         accum_w = accum_w_buffer;
@@ -280,65 +284,19 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
 
             /**
              * ==================================================
-             * Forward pass variables
+             * Run through the forward pass, but only for the t-th primitive:
+             * the forward's accept rule (surfel_alpha), so that the replay
+             * accepts the surfels the forward blended
              * ==================================================
              */
-            S alpha;    // for the currently processed gaussian, per pixel
-            S opac;     // opacity of the currently processed gaussian, per pixel
-            S vis;      // visibility of the currently processed gaussian (the pure gaussian weight, not multiplied by opacity), per pixel
-            S gauss_weight_3d;    // 3D gaussian weight (using the proper intersection of UV space), per pixel
-            S gauss_weight_2d;    // 2D gaussian weight (using the projected 2D mean), per pixel    
-            S gauss_weight;        // minimum of 3D and 2D gaussian weights, per pixel
-
-            vec2<S> s;      // normalized point of intersection on the uv, per pixel
-            vec2<S> d;      // screen-space offset from the pixel to means2d
-            vec3<S> h_u;    // homogeneous plane parameter for us, per pixel
-            vec3<S> h_v;    // homogeneous plane parameter for vs, per pixel
-            vec3<S> ray_cross;    // ray cross product, the ray of plane intersection, per pixel
-            vec3<S> M_w;    // row M_w of the ray transform (gives depth z), per pixel
-            
-            /**
-             * ==================================================
-             * Run through the forward pass, but only for the t-th primitive
-             * ==================================================
-             */
+            SurfelAlpha<S> sa; // this surfel at this pixel
+            S opac;            // its opacity
             if (valid) {
-                vec3<S> xy_opac = xy_opacity_batch[t];
-
+                const vec3<S> xy_opac = xy_opacity_batch[t];
                 opac = xy_opac.z;
-
-                const vec3<S> M_u = M_u_batch[t];
-                const vec3<S> M_v = M_v_batch[t];
-                
-                M_w = M_w_batch[t];
-
-                h_u = px * M_w - M_u;
-                h_v = py * M_w - M_v;
-
-                ray_cross = glm::cross(h_u, h_v);
-
-                // no ray_crossion
-                if (ray_cross.z == 0.0)
-                    valid = false;
-                s = {ray_cross.x / ray_cross.z, ray_cross.y / ray_cross.z};
-
-                // GAUSSIAN KERNEL EVALUATION
-                gauss_weight_3d = s.x * s.x + s.y * s.y;
-                d = {xy_opac.x - px, xy_opac.y - py};
-
-                // 2D gaussian weight using the projected 2D mean
-                gauss_weight_2d = FILTER_INV_SQUARE * (d.x * d.x + d.y * d.y);
-                gauss_weight = min(gauss_weight_3d, gauss_weight_2d);
-
-                // visibility and alpha
-                const S sigma = 0.5f * gauss_weight;
-                vis = __expf(-sigma);
-                alpha = min(0.999f, opac * vis);  // clipped alpha
-
-                // gaussian throw out
-                if (sigma < 0.f || alpha < 1.f / 255.f) {
-                    valid = false;
-                }
+                valid = surfel_alpha<S>(
+                    xy_opac, M_u_batch[t], M_v_batch[t], M_w_batch[t], px, py, sa
+                );
             }
 
             // if all threads are inactive in this warp, skip this loop
@@ -394,14 +352,14 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
 
                 // Undo this surfel's attenuation to recover its prefix T.
                 // potential numerical stability issue if alpha -> 1
-                S ra = 1.0f / (1.0f - alpha);
+                S ra = 1.0f / (1.0f - sa.alpha);
                 T *= ra;
 
                 // update v_rgb for this gaussian
                 // because the weight is computed as: c_i (a_i G_i) * T : T = prod{1, i-1}(1 - a_j G_j)
                 // we have d(img)/d(c_i) = (a_i G_i) * T
                 // where alpha_i is a_i * G_i
-                const S fac = alpha * T;
+                const S fac = sa.alpha * T;
                 GSPLAT_PRAGMA_UNROLL
                 for (uint32_t k = 0; k < COLOR_DIM; ++k) {
                     v_rgb_local[k] += fac * v_render_c[k];
@@ -469,45 +427,42 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                  * 2DGS backward pass: compute gradients of d_out / d_G_i and d_G_i w.r.t geometry parameters
                  * ==================================================
                  */
-                if (opac * vis <= 0.999f) {
-                    S v_depth = 0.f;
+                if (opac * sa.gauss <= MAX_ALPHA) {
                     // d(a_i * G_i) / d(G_i) = a_i
                     const S v_G = opac * v_alpha;
 
                     // case 1: in the forward pass, the proper ray-primitive intersection is used
-                    if (gauss_weight_3d <= gauss_weight_2d) {
+                    if (sa.alpha_from_hit) {
 
                         // derivative of G_i w.r.t. ray-primitive intersection uv coordinates
                         const vec2<S> v_s = {
-                            v_G * -vis * s.x + v_depth * M_w.x,
-                            v_G * -vis * s.y + v_depth * M_w.y
+                            v_G * -sa.gauss * sa.s.x, v_G * -sa.gauss * sa.s.y
                         };
 
                         // backward through the projective transform
                         // @see rasterize_to_pixels_2dgs_fwd.cu to understand what is going on here
-                        const vec3<S> v_z_M_w = {s.x, s.y, 1.0};
-                        const S v_sx_pz = v_s.x / ray_cross.z;
-                        const S v_sy_pz = v_s.y / ray_cross.z;
+                        const S v_sx_pz = v_s.x / sa.ray_cross.z;
+                        const S v_sy_pz = v_s.y / sa.ray_cross.z;
                         const vec3<S> v_ray_cross = {
-                            v_sx_pz, v_sy_pz, -(v_sx_pz * s.x + v_sy_pz * s.y)
+                            v_sx_pz, v_sy_pz, -(v_sx_pz * sa.s.x + v_sy_pz * sa.s.y)
                         };
-                        const vec3<S> v_h_u = glm::cross(h_v, v_ray_cross);
-                        const vec3<S> v_h_v = glm::cross(v_ray_cross, h_u);
+                        const vec3<S> v_h_u = glm::cross(sa.h_v, v_ray_cross);
+                        const vec3<S> v_h_v = glm::cross(v_ray_cross, sa.h_u);
 
                         // derivative of ray-primitive intersection uv coordinates w.r.t. transformation (geometry) coefficients
                         v_M_u_local = {-v_h_u.x, -v_h_u.y, -v_h_u.z};
                         v_M_v_local = {-v_h_v.x, -v_h_v.y, -v_h_v.z};
                         v_M_w_local = {
-                            px * v_h_u.x + py * v_h_v.x + v_depth * v_z_M_w.x,
-                            px * v_h_u.y + py * v_h_v.y + v_depth * v_z_M_w.y,
-                            px * v_h_u.z + py * v_h_v.z + v_depth * v_z_M_w.z
+                            px * v_h_u.x + py * v_h_v.x,
+                            px * v_h_u.y + py * v_h_v.y,
+                            px * v_h_u.z + py * v_h_v.z
                         };
 
                     // case 2: in the forward pass, the 2D gaussian projected gaussian weight is used
                     } else {
                         // computing the derivative of G_i w.r.t. 2d projected gaussian parameters (trivial)
-                        const S v_G_ddelx = -vis * FILTER_INV_SQUARE * d.x;
-                        const S v_G_ddely = -vis * FILTER_INV_SQUARE * d.y;
+                        const S v_G_ddelx = -sa.gauss * FILTER_INV_SQUARE * sa.d.x;
+                        const S v_G_ddely = -sa.gauss * FILTER_INV_SQUARE * sa.d.y;
                         v_xy_local = {v_G * v_G_ddelx, v_G * v_G_ddely};
                         if (v_means2d_abs != nullptr) {
                             v_xy_abs_local = {
@@ -515,7 +470,7 @@ __global__ void rasterize_to_pixels_bwd_2dgs_kernel(
                             };
                         }
                     }
-                    v_opacity_local = vis * v_alpha;
+                    v_opacity_local = sa.gauss * v_alpha;
                 }
 
                 /**

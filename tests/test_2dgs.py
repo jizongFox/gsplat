@@ -1225,7 +1225,6 @@ def test_rasterization_2dgs_distortion_and_median_need_a_depth(
         test_data["Ks"],
         test_data["width"],
         test_data["height"],
-        # "RGB+D" and "RGB+ED" do not take backgrounds=None
         backgrounds=torch.zeros((1, 3), device=device),
         render_mode=render_mode,
     )
@@ -1238,6 +1237,399 @@ def test_rasterization_2dgs_distortion_and_median_need_a_depth(
     hit = alphas > 0
     assert int(hit.sum()) > 0
     torch.testing.assert_close(median[hit], torch.full_like(median[hit], 3.0))
+
+
+def _tilted_surfel_scene():
+    """One splat tilted about x and y, in front of a camera whose principal
+    point is off the image centre."""
+    width, height = 64, 48
+    means = torch.tensor([[0.12, -0.07, 3.0]], device=device)
+    half_x, half_y = math.radians(35.0) / 2, math.radians(20.0) / 2
+    qx = torch.tensor([math.cos(half_x), math.sin(half_x), 0.0, 0.0])
+    qy = torch.tensor([math.cos(half_y), 0.0, math.sin(half_y), 0.0])
+    w1, x1, y1, z1 = qy.tolist()
+    w2, x2, y2, z2 = qx.tolist()
+    quats = torch.tensor(  # qy * qx, wxyz
+        [
+            [
+                w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+                w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+                w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+                w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+            ]
+        ],
+        device=device,
+    )
+    scales = torch.tensor([[0.35, 0.25, 1.0]], device=device)
+    opacities = torch.tensor([0.8], device=device)
+    colors = torch.tensor([[0.2, 0.5, 0.7]], device=device)
+    viewmats = torch.eye(4, device=device)[None]
+    Ks = torch.tensor(
+        [[90.0, 0.0, 27.3], [0.0, 80.0, 29.1], [0.0, 0.0, 1.0]], device=device
+    )[None]
+    return dict(
+        means=means,
+        quats=quats,
+        scales=scales,
+        opacities=opacities,
+        colors=colors,
+        viewmats=viewmats,
+        Ks=Ks,
+        width=width,
+        height=height,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("forward", ["pixel", "subtile"])
+def test_rasterize_to_pixels_2dgs_skips_behind_camera_hit(forward):
+    """A surfel whose plane the pixel's ray meets behind the camera contributes
+    neither output nor gradient.
+
+    The first surfel has alpha from its 3D weight at the only pixel, but its
+    plane hit has camera Z -1. A second, front-facing surfel is accepted by
+    the low-pass weight and has depth 2.
+    """
+    from gsplat.cuda._wrapper import rasterize_to_pixels_2dgs
+
+    means2d = torch.tensor([[[0.0, 0.0], [0.5, 0.5]]], device=device)
+    ray_transforms = torch.tensor(
+        [
+            [
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [4.0, 0.0, 1.0]],
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 2.0]],
+            ]
+        ],
+        device=device,
+        requires_grad=True,
+    )
+    colors = torch.tensor(
+        [[[0.1, 0.2, 0.3, 1.0], [0.7, 0.4, 0.2, 2.0]]],
+        device=device,
+        requires_grad=True,
+    )
+    opacities = torch.tensor([[0.8, 0.6]], device=device, requires_grad=True)
+    out_colors, out_alphas, _, _, median = rasterize_to_pixels_2dgs(
+        means2d,
+        ray_transforms,
+        colors,
+        opacities,
+        torch.zeros((1, 2, 3), device=device),
+        torch.zeros_like(means2d),
+        1,
+        1,
+        16,
+        torch.zeros((1, 1, 1), dtype=torch.int32, device=device),
+        torch.tensor([0, 1], dtype=torch.int32, device=device),
+        forward=forward,
+    )
+    alpha = torch.tensor(0.6, device=device)
+    torch.testing.assert_close(out_alphas[0, 0, 0, 0], alpha)
+    torch.testing.assert_close(
+        out_colors[0, 0, 0], alpha * colors[0, 1], rtol=0, atol=0
+    )
+    torch.testing.assert_close(median[0, 0, 0, 0], torch.tensor(2.0, device=device))
+
+    grad_rt, grad_colors, grad_opacities = torch.autograd.grad(
+        out_colors.sum() + out_alphas.sum() + median.sum(),
+        (ray_transforms, colors, opacities),
+    )
+    for grad in (grad_rt, grad_colors, grad_opacities):
+        assert torch.count_nonzero(grad[0, 0]) == 0
+    # the second surfel's alpha comes from the low-pass: its gradient reaches
+    # means2d, not its ray transform
+    assert torch.count_nonzero(grad_colors[0, 1]) > 0
+    assert torch.count_nonzero(grad_opacities[0, 1]) > 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("with_background", [False, True])
+def test_rasterize_to_pixels_2dgs_distortion_gradient_matches_formula(with_background):
+    """For two samples, distortion is 2 w0 w1 (z1 - z0), where
+    w0=a0 and w1=(1-a0)a1. Check both its analytic value and gradients.
+    The background adds T * bg to the rendered depth channel, which the
+    distortion backward must not count as depth: a non-zero depth background
+    gives the same value and gradients.
+    """
+    from gsplat.cuda._wrapper import rasterize_to_pixels_2dgs
+
+    means2d = torch.tensor([[[0.5, 0.5], [0.5, 0.5]]], device=device)
+    ray_transforms = torch.tensor(
+        [
+            [
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 2.0]],
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 3.0]],
+            ]
+        ],
+        device=device,
+    )
+    colors = torch.tensor([[[0.1, 0.2, 0.3, 2.0], [0.7, 0.4, 0.2, 3.0]]], device=device)
+    opacities = torch.tensor([[0.3, 0.4]], device=device)
+    normals = torch.zeros((1, 2, 3), device=device)
+    densify = torch.zeros_like(means2d)
+    offsets = torch.zeros((1, 1, 1), dtype=torch.int32, device=device)
+    flatten_ids = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    backgrounds = (
+        torch.tensor([[0.3, 0.2, 0.1, 5.0]], device=device) if with_background else None
+    )
+
+    def distort(opacity, color):
+        return rasterize_to_pixels_2dgs(
+            means2d,
+            ray_transforms,
+            color,
+            opacity,
+            normals,
+            densify,
+            1,
+            1,
+            16,
+            offsets,
+            flatten_ids,
+            backgrounds=backgrounds,
+            distloss=True,
+        )[3].sum()
+
+    opacity = opacities.clone().requires_grad_()
+    color = colors.clone().requires_grad_()
+    value = distort(opacity, color)
+    grad_opacity, grad_color = torch.autograd.grad(value, (opacity, color))
+    w0, w1 = 0.3, (1.0 - 0.3) * 0.4
+    delta = 3.0 - 2.0
+    expected = 2.0 * w0 * w1 * delta
+    torch.testing.assert_close(value, torch.tensor(expected, device=device))
+    torch.testing.assert_close(
+        grad_opacity,
+        torch.tensor(
+            [[2.0 * 0.4 * (1.0 - 2.0 * 0.3) * delta, 2.0 * 0.3 * (1.0 - 0.3) * delta]],
+            device=device,
+        ),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    torch.testing.assert_close(
+        grad_color[..., -1],
+        torch.tensor([[-2.0 * w0 * w1, 2.0 * w0 * w1]], device=device),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+    for tensor, grad, index, eps in (
+        (opacity, grad_opacity, (0, 0), 1e-3),
+        (opacity, grad_opacity, (0, 1), 1e-3),
+        (color, grad_color, (0, 0, 3), 1e-3),
+        (color, grad_color, (0, 1, 3), 1e-3),
+    ):
+        plus, minus = tensor.detach().clone(), tensor.detach().clone()
+        plus[index] += eps
+        minus[index] -= eps
+        with torch.no_grad():
+            if tensor is opacity:
+                fd = (distort(plus, colors) - distort(minus, colors)) / (2 * eps)
+            else:
+                fd = (distort(opacities, plus) - distort(opacities, minus)) / (2 * eps)
+        torch.testing.assert_close(grad[index], fd, rtol=1e-3, atol=1e-4)
+
+
+def _reference_surfel_pixel(
+    means2d, ray_transforms, colors, opacities, normals, backgrounds
+):
+    """The 2DGS per-pixel step for one pixel centre (0.5, 0.5), in plain torch:
+    every surfel in order, the alpha rule of surfel_alpha and the blended
+    outputs of SurfelPixel. Autograd gives
+    its gradients, independently of the CUDA backward. The surfels are chosen
+    so that none is skipped and the pixel does not saturate."""
+    pixel = torch.tensor([0.5, 0.5], dtype=means2d.dtype, device=means2d.device)
+    T = torch.ones((), dtype=means2d.dtype, device=means2d.device)
+    color = torch.zeros_like(colors[0, 0])
+    normal = torch.zeros_like(normals[0, 0])
+    distort, accum_w, accum_wz, median = 0.0, 0.0, 0.0, 0.0
+    for i in range(means2d.shape[1]):
+        M_u, M_v, M_w = ray_transforms[0, i]
+        h_u, h_v = pixel[0] * M_w - M_u, pixel[1] * M_w - M_v
+        ray_cross = torch.linalg.cross(h_u, h_v)
+        s = ray_cross[:2] / ray_cross[2]
+        weight_3d = (s * s).sum()
+        d = means2d[0, i] - pixel
+        weight_2d = 2.0 * (d * d).sum()  # FILTER_INV_SQUARE
+        from_hit = bool(weight_3d <= weight_2d)
+        weight = weight_3d if from_hit else weight_2d
+        alpha = torch.clamp(opacities[0, i] * torch.exp(-0.5 * weight), max=0.999)
+        assert float(alpha.detach()) >= 1.0 / 255.0
+        z_center = colors[0, i, -1]
+        w = T * alpha
+        color = color + w * colors[0, i]
+        normal = normal + w * normals[0, i]
+        # nerfacc's distortion with the accumulated weight and depth before i
+        distort = distort + 2.0 * w * (z_center * accum_w - accum_wz)
+        accum_w, accum_wz = accum_w + w, accum_wz + w * z_center
+        if T > 0.5:
+            median = z_center
+        T = T * (1.0 - alpha)
+    assert float(T.detach()) > 1e-4
+    return color + T * backgrounds[0], 1.0 - T, normal, distort, median
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("clamped", [False, True])
+@pytest.mark.parametrize("forward", ["pixel", "subtile"])
+def test_rasterize_to_pixels_2dgs_overlapping_surfels_match_reference(forward, clamped):
+    """Three overlapping surfels at one pixel, each with its alpha from the
+    ray-splat intersection; the median is the second. With clamped, a fourth,
+    opaque surfel behind them is hit at s = (0, 0)
+    (M_u.z = M_v.z = M_w.z / 2): its alpha is clamped to MAX_ALPHA, so it has
+    no geometry gradient.
+    Every output (colours with a non-zero background, alpha, normal,
+    distortion and median) and its gradient with respect to means2d,
+    ray_transforms, colours, opacities, normals and backgrounds match the
+    torch reference. The back-to-front suffix terms of the alpha gradient are
+    non-zero for all surfels but the last."""
+    from gsplat.cuda._wrapper import rasterize_to_pixels_2dgs
+
+    n = 4 if clamped else 3
+    leaves = dict(
+        means2d=torch.tensor([[[6.0, 5.0], [-5.0, 7.0], [8.0, -6.0], [7.0, 7.0]]]),
+        ray_transforms=torch.tensor(
+            [
+                [
+                    [[1.0, 0.2, 0.30], [0.1, 0.9, 0.40], [0.20, -0.10, 2.0]],
+                    [[1.1, 0.1, 0.70], [0.0, 1.2, 0.20], [-0.15, 0.10, 3.0]],
+                    [[0.9, -0.1, 0.55], [0.2, 1.0, 0.95], [0.10, 0.25, 4.0]],
+                    [[1.0, 0.1, 2.50], [0.05, 1.1, 2.50], [0.15, -0.05, 5.0]],
+                ]
+            ]
+        ),
+        # the last channel is the centre camera Z, M_w.z
+        colors=torch.tensor(
+            [
+                [
+                    [0.1, 0.8, 0.3, 2.0],
+                    [0.7, 0.4, 0.2, 3.0],
+                    [0.5, 0.1, 0.9, 4.0],
+                    [0.3, 0.6, 0.2, 5.0],
+                ]
+            ]
+        ),
+        opacities=torch.tensor([[0.6, 0.5, 0.7, 0.9995]]),
+        normals=torch.tensor(
+            [
+                [
+                    [0.0, 0.6, -0.8],
+                    [0.3, 0.0, -0.95],
+                    [-0.2, 0.2, -0.96],
+                    [0.1, -0.1, -0.99],
+                ]
+            ]
+        ),
+        backgrounds=torch.tensor([[0.3, 0.2, 0.1, 5.0]]),
+    )
+    leaves = {k: v if k == "backgrounds" else v[:, :n] for k, v in leaves.items()}
+    g = torch.Generator().manual_seed(3)
+    out_weights = [
+        torch.rand(shape, generator=g, dtype=torch.float64)
+        for shape in ((4,), (), (3,), (), ())
+    ]
+
+    def loss_of(outs):
+        outs = [o.reshape(w.shape).double() for o, w in zip(outs, out_weights)]
+        return sum((o * w.to(o.device)).sum() for o, w in zip(outs, out_weights))
+
+    cuda_leaves = {k: v.to(device).clone().requires_grad_() for k, v in leaves.items()}
+    outs = rasterize_to_pixels_2dgs(
+        cuda_leaves["means2d"],
+        cuda_leaves["ray_transforms"],
+        cuda_leaves["colors"],
+        cuda_leaves["opacities"],
+        cuda_leaves["normals"],
+        torch.zeros((1, n, 2), device=device),
+        1,
+        1,
+        16,
+        torch.zeros((1, 1, 1), dtype=torch.int32, device=device),
+        torch.arange(n, dtype=torch.int32, device=device),
+        backgrounds=cuda_leaves["backgrounds"],
+        distloss=True,
+        forward=forward,
+    )
+    grads = torch.autograd.grad(loss_of(outs), list(cuda_leaves.values()))
+
+    ref_leaves = {k: v.double().requires_grad_() for k, v in leaves.items()}
+    ref_outs = _reference_surfel_pixel(*ref_leaves.values())
+    # means2d only enters the low-pass weight, which sets no alpha here
+    ref_grads = torch.autograd.grad(
+        loss_of(ref_outs), list(ref_leaves.values()), allow_unused=True
+    )
+    ref_grads = [
+        torch.zeros_like(v) if gr is None else gr
+        for v, gr in zip(ref_leaves.values(), ref_grads)
+    ]
+
+    for name, o, r in zip(
+        ("colors", "alphas", "normals", "distort", "median"),
+        outs,
+        ref_outs,
+    ):
+        torch.testing.assert_close(
+            o.detach().cpu().double().reshape(r.shape),
+            r.detach(),
+            rtol=1e-5,
+            atol=1e-6,
+            msg=name,
+        )
+    assert float(ref_grads[1].abs().max()) > 0
+    if clamped:
+        # its depth is a colour channel: no gradient reaches its ray transform
+        assert float(grads[1][0, 3].abs().max()) == 0
+    # The backward starts from T_final = 1 - render_alphas, in float. Behind the
+    # clamped surfel T_final is about 4e-4, so its rounding (about 6e-8) is a
+    # relative error of about 1.5e-4 in every recovered T; the distortion's
+    # alpha gradient, a difference of larger terms, shows it most.
+    atol = 2e-4 if clamped else 1e-5
+    for name, gr, r in zip(ref_leaves, grads, ref_grads):
+        torch.testing.assert_close(
+            gr.cpu().double(),
+            r,
+            rtol=1e-4,
+            atol=atol * max(1.0, float(r.abs().max())),
+            msg=name,
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("render_mode", ["RGB+D", "RGB+ED"])
+def test_rasterization_2dgs_depth_modes_without_backgrounds(render_mode):
+    """backgrounds=None is a zero background in the RGB + depth modes too."""
+    from gsplat.rendering import rasterization_2dgs
+
+    scene = _tilted_surfel_scene()
+
+    def render(backgrounds):
+        leaves = [
+            scene[k].clone().requires_grad_()
+            for k in ("means", "quats", "scales", "opacities", "colors")
+        ]
+        outs = rasterization_2dgs(
+            *leaves,
+            scene["viewmats"],
+            scene["Ks"],
+            scene["width"],
+            scene["height"],
+            backgrounds=backgrounds,
+            render_mode=render_mode,
+        )
+        images = [o for o in outs[:6] if o is not None]
+        g = torch.Generator(device=device).manual_seed(0)
+        loss = sum(
+            (o * torch.rand(o.shape, generator=g, device=device)).sum() for o in images
+        )
+        return [o.detach() for o in images], torch.autograd.grad(loss, leaves)
+
+    images_none, grads_none = render(None)
+    images_zero, grads_zero = render(torch.zeros((1, 3), device=device))
+    for a, b in zip(images_none, images_zero):
+        torch.testing.assert_close(a, b)
+    for a, b in zip(grads_none, grads_zero):
+        torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":

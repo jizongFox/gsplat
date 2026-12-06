@@ -2363,6 +2363,9 @@ def rasterize_to_pixels_2dgs(
 ) -> Tuple[Tensor, Tensor]:
     """Rasterize Gaussians to pixels.
 
+    A surfel is skipped at a pixel whose ray meets it behind the camera, where
+    the ray-splat intersection, not the screen-space low-pass, sets its alpha.
+
     Pixels of masked-out tiles (``masks`` False) get the background color (0
     without backgrounds) and the values of an empty pixel in every other output
     (alpha, normal, distortion and median depth 0).

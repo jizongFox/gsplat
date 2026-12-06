@@ -1,6 +1,7 @@
 #include "bindings.h"
 #include "types.cuh"
 #include "2dgs.cuh"
+#include "raster_alpha_2dgs.cuh"
 #include <cooperative_groups.h>
 #include <cub/cub.cuh>
 #include <cuda_runtime.h>
@@ -147,41 +148,18 @@ __global__ void rasterize_to_indices_in_range_kernel(
         // process gaussians in the current batch for this pixel
         uint32_t batch_size = min(block_size, isect_range_end - batch_start);
         for (uint32_t t = 0; (t < batch_size) && !done; ++t) {
-            const vec3<T> M_u = M_u_batch[t];
-            const vec3<T> M_v = M_v_batch[t];
-            const vec3<T> M_w = M_w_batch[t];
-            const vec3<T> xy_opac = xy_opacity_batch[t];
-            const T opac = xy_opac.z;
-
-            const vec3<T> h_u = px * M_w - M_u;
-            const vec3<T> h_v = py * M_w - M_v;
-
-            const vec3<T> ray_cross = glm::cross(h_u, h_v);
-
-            if (ray_cross.z == 0.0)
-                continue;
-
-            const vec2<T> s = {
-                ray_cross.x / ray_cross.z, ray_cross.y / ray_cross.z
-            };
-            const T gauss_weight_3d = s.x * s.x + s.y * s.y;
-
-            // Low pass filter
-            const vec2<T> d = {xy_opac.x - px, xy_opac.y - py};
-            // 2D screen distance
-            const T gauss_weight_2d =
-                FILTER_INV_SQUARE * (d.x * d.x + d.y * d.y);
-            const T gauss_weight = min(gauss_weight_3d, gauss_weight_2d);
-
-            const T sigma = 0.5f * gauss_weight;
-            T alpha = min(0.999f, opac * __expf(-sigma));
-
-            if (sigma < 0.f || alpha < 1.f / 255.f) {
+            // the accept rule of the forward (raster_alpha_2dgs.cuh)
+            SurfelAlpha<T> sa;
+            if (!surfel_alpha<T>(
+                    xy_opacity_batch[t], M_u_batch[t], M_v_batch[t],
+                    M_w_batch[t], px, py, sa
+                )) {
                 continue;
             }
 
-            next_trans = trans * (1.0f - alpha);
-            if (next_trans <= 1e-4) { // this pixel is done: exclusive
+            next_trans = surfel_next_T(trans, sa.alpha);
+            if (next_trans <= TRANSMITTANCE_THRESHOLD) {
+                // this pixel is done: exclusive
                 done = true;
                 break;
             }
