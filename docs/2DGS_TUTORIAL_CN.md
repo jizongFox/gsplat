@@ -34,7 +34,7 @@
 | `gsplat/cuda/csrc/fully_fused_projection_2dgs_fwd.cu` | 投影前向（非 packed）：射线变换、`means2d`、`radii`、`depths`、法向 |
 | `gsplat/cuda/csrc/fully_fused_projection_packed_2dgs_fwd.cu` | 投影前向（packed） |
 | `gsplat/cuda/csrc/fully_fused_projection_2dgs_bwd.cu`、`fully_fused_projection_packed_2dgs_bwd.cu` | 投影反向 |
-| `gsplat/cuda/include/2dgs.cuh` | 投影反向的核心 `compute_ray_transforms_aabb_vjp`；常量 `FILTER_INV_SQUARE` |
+| `gsplat/cuda/include/2dgs.cuh` | 投影反向的两步：`surfel_center_vjp`（`means2d`、`depths` 对 `M` 的梯度）和 `ray_transforms_vjp`（`M` 到 splat 参数）；常量 `FILTER_INV_SQUARE` |
 | `gsplat/cuda/csrc/isect_tiles.cu` | tile 求交、排序键、Compact Box（`cb_derive_q_from_ray_transform`） |
 | `gsplat/cuda/include/raster_alpha_2dgs.cuh` | 每个像素的 alpha（`surfel_alpha`）和混合（`surfel_blend`），两种前向 kernel 共用 |
 | `gsplat/cuda/csrc/rasterize_to_pixels_2dgs_fwd.cu`、`rasterize_to_pixels_2dgs_fwd_subtile.cuh` | 光栅化前向：`pixel` 和 `subtile` 两种 kernel |
@@ -711,9 +711,9 @@ v_densify = ( v_M_rast[0][2],  v_M_rast[1][2] ) · M[2][2]
 
 它借助 `rasterization_2dgs` 里一个形状和 `means2d` 相同的占位张量 `densify` 返回，存在 `meta["gradient_2dgs"].grad` 中。`simple_trainer_2dgs.py` 用 `DefaultStrategy(key_for_gradient="gradient_2dgs")` 拿它做致密化，因为 `means2d` 的梯度只来自低通项（8.1 节），不适合作为致密化的依据。
 
-### 8.3 投影反向（`2dgs.cuh` 的 `compute_ray_transforms_aabb_vjp`）
+### 8.3 投影反向（`2dgs.cuh` 的 `surfel_center_vjp` 和 `ray_transforms_vjp`）
 
-输入是 8.1 节的 `v_M_rast`，以及 `means2d`、`depths`、`normals` 收到的梯度 `v_means2d`、`v_depth`、`v_normal`。以 `v_M = v_M_rast` 为初值，依次加上深度和 `means2d` 的贡献，再把 `v_M` 链式传回 splat 参数。
+`means2d` 和 `depths` 都是 `M` 的函数，所以它们的梯度先换算成对 `M` 的梯度（第 1、2 步，`_SurfelCenters2DGS` 调用 `surfel_centers_bwd_2dgs`），autograd 再把它和 8.1 节的 `v_M_rast` 相加，得到返回的 `ray_transforms` 收到的总梯度 `v_M`。投影反向（第 3 步，`fully_fused_projection_bwd_2dgs`）拿到的就是这个总和，再把它和 `normals` 的梯度 `v_normal` 链式传回 splat 参数。
 
 1. **深度**：`depths = M[2][2]`，所以 `v_M[2][2] += v_depth`。
 2. **means2d**：由 5.2、5.3 节，`means2d = (S_02 / S_22, S_12 / S_22)`，其中 `S_ij = M_i C M_jᵀ = Σ_k d_k · M_i[k] · M_j[k]`。对它关于 `M_u`、`M_v`、`M_w` 求导，加到 `v_M` 上。`M_w` 同时出现在 `S_02`（或 `S_12`）和 `S_22` 中：
@@ -722,7 +722,7 @@ v_densify = ( v_M_rast[0][2],  v_M_rast[1][2] ) · M[2][2]
    ∂(S_02 / S_22) / ∂M_w[k] = d_k · ( M_u[k] / S_22 − 2 · S_02 · M_w[k] / S_22² )
    ```
 
-   （提交 `3131b22` 修正了这里：之前在 `S_02` 处只保留了 `M_u[k] · M_w[k]` 一项，对倾斜的 splat 误差约 10%。）累加完成的 `v_M` 在代码中叫 `v_ray_transforms_total`。
+   （提交 `3131b22` 修正了这里：之前在 `S_02` 处只保留了 `M_u[k] · M_w[k]` 一项，对倾斜的 splat 误差约 10%。）
 3. **链式法则回到 splat 参数**：由 4.1 节，`M = K · uv_to_cam`，`uv_to_cam = [R s_u t_u | R s_v t_v | R p_k + t]`。先得到 `uv_to_cam` 的梯度，再把它的三列转回世界系，记作 `g₀`、`g₁`、`g₂`（代码中这个矩阵叫 `v_RS`）：
 
    ```text
@@ -761,7 +761,7 @@ P_h = [[s_u t_u,  s_v t_v,  p_k],
   ```
 
   只对 `radii > 0` 的条目求和。具体实现由环境变量 `GSPLAT_GRAD_K_2DGS_IMPL` 选择：`reference`、`direct` 或 `visible_single_camera`（默认），测试保证它们和 `reference` 一致。
-- **packed 模式**用的不是 8.3 节累加后的 `v_M`，而是 `v_M_rast`，也没有法向项，所以相机梯度不完整（docstring 里有警告）。
+- **packed 模式**同样用 8.3 节的总梯度 `v_M`，但 `viewmats` 的梯度没有法向项（docstring 里有警告）。
 - 两种模式都会把相机梯度中的 NaN 和 Inf 置为 0。
 
 ---
@@ -829,7 +829,7 @@ P_h = [[s_u t_u,  s_v t_v,  p_k],
 5. **`"RGB+D"`、`"RGB+ED"` 目前必须传 `backgrounds`**：`rendering.py` 里直接执行 `torch.cat((backgrounds, ...))`，`backgrounds=None` 时会报 `TypeError`。
 6. **中位深度和 distortion 读的是最后一个颜色通道**：只在深度模式下有意义。另外，如果 `D + 1` 不是支持的通道数（1、2、3、4、8、16、…、512），`rasterize_to_pixels_2dgs` 会在深度通道**之后**补上未初始化的通道（`torch.empty`），这时“最后一个通道”就不再是深度。
 7. **非 packed 模式下，被剔除条目的 `means2d`、`ray_transforms`、`normals` 是未初始化的**（4.4 节）。
-8. **packed 模式下相机梯度不完整**（8.4 节）。
+8. **packed 模式下 `viewmats` 的梯度缺法向项**（8.4 节）。
 9. **`absgrad` 只作用于 `means2d`**，而 `means2d` 的梯度只来自低通项；`gradient_2dgs` 没有 `.absgrad`。
 10. **`K` 的 skew 被忽略**（4.2 节）。
 11. **梯度不能逐位复现**（`atomicAdd`，8.1 节）。

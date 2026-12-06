@@ -404,6 +404,58 @@ def test_projection_2dgs(test_data):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("packed", [False, True])
+def test_projection_2dgs_ray_transforms_grad_is_total(test_data, packed: bool):
+    """means2d and depths are functions of the ray transform M, so the gradient
+    autograd gives the returned ray_transforms must include their terms."""
+    from gsplat.cuda._wrapper import fully_fused_projection_2dgs
+
+    torch.manual_seed(0)
+    viewmats, Ks = _make_two_camera_inputs(test_data)
+    outputs = fully_fused_projection_2dgs(
+        test_data["means"].detach().clone().requires_grad_(True),
+        test_data["quats"],
+        test_data["scales"],
+        viewmats,
+        Ks,
+        test_data["width"],
+        test_data["height"],
+        packed=packed,
+    )
+    radii, means2d, depths, ray_transforms, _ = outputs[-5:]
+    ray_transforms.retain_grad()
+    visible = radii > 0
+    assert visible.any()
+    v_means2d = torch.randn_like(means2d)
+    v_depths = torch.randn_like(depths)
+    v_ray_transforms = torch.randn_like(ray_transforms)
+    loss = (
+        (means2d * v_means2d)[visible].sum()
+        + (depths * v_depths)[visible].sum()
+        + (ray_transforms * v_ray_transforms)[visible].sum()
+    )
+    loss.backward()
+
+    # means2d = (S_02, S_12) / S_22 with S = M diag(1, 1, -1) M^T, depths = M[2, 2]
+    M = ray_transforms.detach()[visible].double().requires_grad_(True)
+    d = torch.tensor([1.0, 1.0, -1.0], device=device, dtype=torch.float64)
+    S_02 = (M[:, 0] * M[:, 2] * d).sum(-1)
+    S_12 = (M[:, 1] * M[:, 2] * d).sum(-1)
+    S_22 = (M[:, 2] * M[:, 2] * d).sum(-1)
+    ref_means2d = torch.stack([S_02, S_12], dim=-1) / S_22[:, None]
+    ref_loss = (
+        (ref_means2d * v_means2d[visible].double()).sum()
+        + (M[:, 2, 2] * v_depths[visible].double()).sum()
+        + (M * v_ray_transforms[visible].double()).sum()
+    )
+    (expected,) = torch.autograd.grad(ref_loss, M)
+
+    torch.testing.assert_close(
+        ray_transforms.grad[visible].double(), expected, rtol=1e-4, atol=1e-4
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
 def test_projection_2dgs_normal_viewmat_grad(test_data):
     from gsplat.cuda._torch_impl_2dgs import _fully_fused_projection_2dgs
     from gsplat.cuda._wrapper import fully_fused_projection_2dgs

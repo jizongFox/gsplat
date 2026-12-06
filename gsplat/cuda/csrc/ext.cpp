@@ -65,6 +65,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "fully_fused_projection_bwd_2dgs",
         &gsplat::fully_fused_projection_bwd_2dgs_tensor
     );
+    m.def(
+        "surfel_centers_bwd_2dgs",
+        &gsplat::surfel_centers_bwd_2dgs_tensor
+    );
 
     m.def(
         "fully_fused_projection_packed_fwd_2dgs",

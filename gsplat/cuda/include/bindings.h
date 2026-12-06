@@ -352,7 +352,7 @@ fully_fused_projection_fwd_2dgs_tensor(
     const float radius_clip
 );
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 fully_fused_projection_bwd_2dgs_tensor(
     // fwd inputs
     const torch::Tensor &means,    // [N, 3]
@@ -363,15 +363,19 @@ fully_fused_projection_bwd_2dgs_tensor(
     const uint32_t image_width,
     const uint32_t image_height,
     // fwd outputs
-    const torch::Tensor &radii,  // [C, N]
-    const torch::Tensor &ray_transforms, // [C, N, 3, 3]
+    const torch::Tensor &radii, // [C, N]
     // grad outputs
-    const torch::Tensor &v_means2d, // [C, N, 2]
-    const torch::Tensor &v_depths,  // [C, N]
-    const torch::Tensor &v_normals, // [C, N, 3]
-    const torch::Tensor &v_ray_transforms,  // [C, N, 3, 3]
-    const bool viewmats_requires_grad,
-    const bool camera_requires_grad
+    const torch::Tensor &v_normals,        // [C, N, 3]
+    const torch::Tensor &v_ray_transforms, // [C, N, 3, 3], total dL/dM
+    const bool viewmats_requires_grad
+);
+
+// dL/dM of the splat-centre outputs (means2d, depths) of the 2DGS projection.
+torch::Tensor surfel_centers_bwd_2dgs_tensor(
+    const torch::Tensor &radii,                    // [C, N] or [nnz]
+    const torch::Tensor &ray_transforms,           // [C, N, 3, 3] or [nnz, 3, 3]
+    const at::optional<torch::Tensor> &v_means2d,  // [C, N, 2] or [nnz, 2]
+    const at::optional<torch::Tensor> &v_depths    // [C, N] or [nnz]
 );
 
 // Returns colors, alphas, normals, distort, median, last_ids, median_ids,
@@ -500,12 +504,9 @@ fully_fused_projection_packed_bwd_2dgs_tensor(
     // fwd outputs
     const torch::Tensor &camera_ids,   // [nnz]
     const torch::Tensor &gaussian_ids, // [nnz]
-    const torch::Tensor &ray_transforms,       // [nnz, 3, 3]
     // grad outputs
-    const torch::Tensor &v_means2d, // [nnz, 2]
-    const torch::Tensor &v_depths,  // [nnz]
-    const torch::Tensor &v_normals, // [nnz, 3]
-    const torch::Tensor &v_ray_transforms,  // [nnz, 3, 3]
+    const torch::Tensor &v_ray_transforms, // [nnz, 3, 3], total dL/dM
+    const torch::Tensor &v_normals,        // [nnz, 3]
     const bool viewmats_requires_grad,
     const bool sparse_grad
 );
