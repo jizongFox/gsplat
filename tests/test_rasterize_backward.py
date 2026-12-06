@@ -93,7 +93,7 @@ def _grads(scene, backward):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
 @pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize("channels", [1, 3, 4, 7, 8, 9, 16])
+@pytest.mark.parametrize("channels", [1, 3, 4, 5, 6, 7, 8, 9, 16])
 def test_warp_private_backward_matches_block(channels, packed):
     scene = _scene(channels, packed)
     outs_b, grads_b = _grads(scene, "block")

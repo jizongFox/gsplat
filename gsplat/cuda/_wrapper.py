@@ -1,5 +1,6 @@
 import os
 import warnings
+from functools import lru_cache
 from typing import Callable, Optional, Tuple, Any, Union, overload
 
 import torch
@@ -18,6 +19,57 @@ def _make_lazy_cuda_func(name: str) -> Callable:
         return getattr(_C, name)(*args, **kwargs)
 
     return call_cuda
+
+
+@lru_cache(maxsize=1)
+def _raster_supported_channels() -> Tuple[int, ...]:
+    """The channel counts the rasterizers are compiled for, ascending."""
+    return tuple(sorted(_make_lazy_cuda_func("raster_supported_channels")()))
+
+
+def _check_raster_channels(channels: int) -> None:
+    max_channels = _raster_supported_channels()[-1]
+    if channels == 0 or channels > max_channels:
+        raise ValueError(
+            f"Unsupported number of color channels: {channels} "
+            f"(maximum is {max_channels})"
+        )
+
+
+def _pad_raster_channels(
+    colors: Tensor,
+    backgrounds: Optional[Tensor],
+) -> Tuple[Tensor, Optional[Tensor], slice]:
+    """Zero-pads the channels of `colors` and `backgrounds` up to the next
+    compiled count. Returns them and the slice of the rendered channels to
+    keep. The zeros go in front: the 2DGS rasterizer reads the last channel as
+    the depth, and the 3DGS one blends every channel alike."""
+    channels = colors.shape[-1]
+    _check_raster_channels(channels)
+
+    padded_channels = (
+        next(size for size in _raster_supported_channels() if size >= channels)
+        - channels
+    )
+    keep = slice(padded_channels, None)
+    if padded_channels == 0:
+        return colors, backgrounds, keep
+
+    padding_shape = (*colors.shape[:-1], padded_channels)
+    color_padding = torch.zeros(
+        padding_shape, device=colors.device, dtype=colors.dtype
+    )
+    colors = torch.cat((color_padding, colors), dim=-1)
+
+    if backgrounds is not None:
+        background_padding = torch.zeros(
+            (*backgrounds.shape[:-1], padded_channels),
+            device=backgrounds.device,
+            dtype=backgrounds.dtype,
+        )
+        backgrounds = torch.cat((background_padding, backgrounds), dim=-1)
+
+    return colors, backgrounds, keep
 
 
 def selective_adam_update(
@@ -543,7 +595,7 @@ def rasterize_to_pixels(
     Args:
         means2d: Projected Gaussian means. [C, N, 2] if packed is False, [nnz, 2] if packed is True.
         conics: Inverse of the projected covariances with only upper triangle values. [C, N, 3] if packed is False, [nnz, 3] if packed is True.
-        colors: Gaussian colors or ND features. [C, N, channels] if packed is False, [nnz, channels] if packed is True.
+        colors: Gaussian colors or ND features. [C, N, channels] if packed is False, [nnz, channels] if packed is True. Up to 64 channels are supported; other positive counts are zero-padded to the next compiled size.
         opacities: Gaussian opacities that support per-view values. [C, N] if packed is False, [nnz] if packed is True.
         image_width: Image width.
         image_height: Image height.
@@ -580,7 +632,6 @@ def rasterize_to_pixels(
     if backward not in ("block", "warp_private"):
         raise ValueError(f"Unknown backward kernel: {backward!r}")
     C = isect_offsets.size(0)
-    device = means2d.device
     if packed:
         nnz = means2d.size(0)
         assert means2d.shape == (nnz, 2), means2d.shape
@@ -600,52 +651,7 @@ def rasterize_to_pixels(
         assert masks.shape == isect_offsets.shape, masks.shape
         masks = masks.contiguous()
 
-    # Pad the channels to the nearest supported number if necessary
-    channels = colors.shape[-1]
-    if channels > 513 or channels == 0:
-        # TODO: maybe worth to support zero channels?
-        raise ValueError(f"Unsupported number of color channels: {channels}")
-    if channels not in (
-        1,
-        2,
-        3,
-        4,
-        5,
-        8,
-        9,
-        16,
-        17,
-        32,
-        33,
-        64,
-        65,
-        128,
-        129,
-        256,
-        257,
-        512,
-        513,
-    ):
-        padded_channels = (1 << (channels - 1).bit_length()) - channels
-        colors = torch.cat(
-            [
-                colors,
-                torch.zeros(*colors.shape[:-1], padded_channels, device=device),
-            ],
-            dim=-1,
-        )
-        if backgrounds is not None:
-            backgrounds = torch.cat(
-                [
-                    backgrounds,
-                    torch.zeros(
-                        *backgrounds.shape[:-1], padded_channels, device=device
-                    ),
-                ],
-                dim=-1,
-            )
-    else:
-        padded_channels = 0
+    colors, backgrounds, keep = _pad_raster_channels(colors, backgrounds)
 
     tile_height, tile_width = isect_offsets.shape[1:3]
     assert tile_height * tile_size >= image_height, (
@@ -672,9 +678,7 @@ def rasterize_to_pixels(
         backward == "warp_private",
     )
 
-    if padded_channels > 0:
-        render_colors = render_colors[..., :-padded_channels]
-    return render_colors, render_alphas
+    return render_colors[..., keep], render_alphas
 
 
 @torch.no_grad()
@@ -2366,7 +2370,8 @@ def rasterize_to_pixels_2dgs(
     Args:
         means2d: Projected Gaussian means. [C, N, 2] if packed is False, [nnz, 2] if packed is True.
         ray_transforms: row-major ray transforms [K R s_u t_u | K R s_v t_v | K (R p_k + t)], mapping splat (u, v, 1) to pixel (x * z, y * z, z). [C, N, 3, 3] if packed is False, [nnz, 3, 3] if packed is True.
-        colors: Gaussian colors or ND features. [C, N, channels] if packed is False, [nnz, channels] if packed is True.
+        colors: Gaussian colors or ND features. [C, N, channels] if packed is False, [nnz, channels] if packed is True. Up to 64 channels are supported; other positive counts are zero-padded to the next compiled size.
+            The last channel is taken as each surfel's depth for the distortion and the median depth (`rasterization_2dgs` appends the depth there in its depth render modes); without a depth channel, those two outputs are computed from the last feature.
         opacities: Gaussian opacities that support per-view values. [C, N] if packed is False, [nnz] if packed is True.
         normals: The normals in camera space. [C, N, 3] if packed is False, [nnz, 3] if packed is True.
         densify: Gradient carrier with the same shape as `means2d`. The backward
@@ -2390,15 +2395,14 @@ def rasterize_to_pixels_2dgs(
         - **Rendered colors**.      [C, image_height, image_width, channels]
         - **Rendered alphas**.      [C, image_height, image_width, 1]
         - **Rendered normals**.     [C, image_height, image_width, 3]
-        - **Rendered distortion**.  [C, image_height, image_width, 1]
-        - **Rendered median depth**.[C, image_height, image_width, 1]
+        - **Rendered distortion** of the last channel of `colors`. [C, image_height, image_width, 1]
+        - **Rendered median depth**: the last channel of `colors` of the surfel that brings the accumulated opacity over 0.5. [C, image_height, image_width, 1]
 
 
     """
     if forward not in ("pixel", "subtile"):
         raise ValueError(f"Unknown forward kernel: {forward!r}")
     C = isect_offsets.size(0)
-    device = means2d.device
     if packed:
         nnz = means2d.size(0)
         assert means2d.shape == (nnz, 2), means2d.shape
@@ -2419,29 +2423,7 @@ def rasterize_to_pixels_2dgs(
         # assert backgrounds.shape == (C, colors.shape[-1]), backgrounds.shape
         backgrounds = backgrounds.contiguous()
 
-    # Pad the channels to the nearest supported number if necessary
-    channels = colors.shape[-1]
-    if channels > 512 or channels == 0:
-        # TODO: maybe worth to support zero channels?
-        raise ValueError(f"Unsupported number of color channels: {channels}")
-    if channels not in (1, 2, 3, 4, 8, 16, 32, 64, 128, 256, 512):
-        padded_channels = (1 << (channels - 1).bit_length()) - channels
-        colors = torch.cat(
-            [colors, torch.empty(*colors.shape[:-1], padded_channels, device=device)],
-            dim=-1,
-        )
-        if backgrounds is not None:
-            backgrounds = torch.cat(
-                [
-                    backgrounds,
-                    torch.empty(
-                        *backgrounds.shape[:-1], padded_channels, device=device
-                    ),
-                ],
-                dim=-1,
-            )
-    else:
-        padded_channels = 0
+    colors, backgrounds, keep = _pad_raster_channels(colors, backgrounds)
     tile_height, tile_width = isect_offsets.shape[1:3]
     assert tile_height * tile_size >= image_height, (
         f"Assert Failed: {tile_height} * {tile_size} >= {image_height}"
@@ -2475,10 +2457,13 @@ def rasterize_to_pixels_2dgs(
         forward == "subtile",
     )
 
-    if padded_channels > 0:
-        render_colors = render_colors[..., :-padded_channels]
-
-    return render_colors, render_alphas, render_normals, render_distort, render_median
+    return (
+        render_colors[..., keep],
+        render_alphas,
+        render_normals,
+        render_distort,
+        render_median,
+    )
 
 
 @torch.no_grad()

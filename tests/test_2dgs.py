@@ -1204,6 +1204,42 @@ def test_rasterization_2dgs_distloss_grad_matches_per_camera():
         )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA device")
+@pytest.mark.parametrize("render_mode", ["RGB", "D", "ED", "RGB+D", "RGB+ED"])
+def test_rasterization_2dgs_distortion_and_median_need_a_depth(
+    test_data, render_mode
+):
+    """The rasterizer reads the last channel as the depth. With
+    render_mode="RGB" that is a colour, so the distortion and the median are
+    None, in meta too; the depth modes render them, the median being the
+    surfels' depth (all at z = 3) wherever one is hit."""
+    from gsplat.rendering import rasterization_2dgs
+
+    _, alphas, _, _, distort, median, meta = rasterization_2dgs(
+        test_data["means"],
+        test_data["quats"],
+        test_data["scales"],
+        test_data["opacities"].squeeze(0),
+        test_data["colors"].squeeze(0),
+        test_data["viewmats"],
+        test_data["Ks"],
+        test_data["width"],
+        test_data["height"],
+        # "RGB+D" and "RGB+ED" do not take backgrounds=None
+        backgrounds=torch.zeros((1, 3), device=device),
+        render_mode=render_mode,
+    )
+    if render_mode == "RGB":
+        assert distort is None and median is None
+        assert meta["render_distort"] is None
+        return
+    assert distort.shape == median.shape == alphas.shape
+    assert meta["render_distort"] is distort
+    hit = alphas > 0
+    assert int(hit.sum()) > 0
+    torch.testing.assert_close(median[hit], torch.full_like(median[hit], 3.0))
+
+
 if __name__ == "__main__":
     test_projection_2dgs(test_data())
     test_rasterize_to_pixels_2dgs(test_data())

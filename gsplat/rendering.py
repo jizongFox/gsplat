@@ -14,6 +14,7 @@ from .cuda._wrapper import (
     isect_tiles,
     rasterize_to_pixels,
     rasterize_to_pixels_2dgs,
+    _check_raster_channels,
     spherical_harmonics,
 )
 from .distributed import (
@@ -83,7 +84,8 @@ def rasterization(
     .. note::
         **Support N-D Features**: If `sh_degree` is None,
         the `colors` is expected to be with shape [N, D] or [C, N, D], in which D is the channel of
-        the features to be rendered. The computation is slow when D > 32 at the moment.
+        the features to be rendered. At most 64 output channels (including a rendered depth
+        channel) are supported by the rasterizer.
         If `sh_degree` is set, the `colors` is expected to be the SH coefficients with
         shape [N, K, 3] or [C, N, K, 3], where K is the number of SH bases. In this case, it is expected
         that :math:`(\\textit{sh_degree} + 1) ^ 2 \\leq K`, where `sh_degree` controls the
@@ -194,7 +196,8 @@ def rasterization(
             "antialiased". Default is "classic".
         channel_chunk: The number of channels to render in one go. Default is 32.
             If the required rendering channels are larger than this value, the rendering
-            will be done looply in chunks.
+            will be done looply in chunks. The total output, including a rendered depth
+            channel, must not exceed 64 channels.
         distributed: Whether to use distributed rendering. Default is False. If True,
             The input Gaussians are expected to be a subset of scene in each rank, and
             the function will collaboratively render the images for all ranks.
@@ -515,6 +518,8 @@ def rasterization(
             backgrounds = torch.zeros(C, 1, device=backgrounds.device)
     else:  # RGB
         pass
+
+    _check_raster_channels(colors.shape[-1])
 
     # Identify intersecting tiles
     tile_width = math.ceil(width / float(tile_size))
@@ -1067,7 +1072,9 @@ def rasterization_2dgs(
     depth_mode: Literal["expected", "median"] = "expected",
     normals_coordinate: Literal["world", "camera"] = "world",
     rasterize_forward: Literal["pixel", "subtile"] = "pixel",
-) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Dict]:
+) -> Tuple[
+    Tensor, Tensor, Tensor, Optional[Tensor], Optional[Tensor], Optional[Tensor], Dict
+]:
     """Rasterize a set of 2D Gaussians (N) to a batch of image planes (C).
 
     This function supports a handful of features, similar to the :func:`rasterization` function.
@@ -1085,6 +1092,8 @@ def rasterization_2dgs(
         scales: The scales of the Gaussians. [N, 3]
         opacities: The opacities of the Gaussians. [N]
         colors: The colors of the Gaussians. [(C,) N, D] or [(C,) N, K, 3] for SH coefficients.
+            At most 64 rendered channels, including the depth channel that "RGB+D"
+            and "RGB+ED" append.
         viewmats: The world-to-cam transformation of the cameras. [C, 4, 4]
         Ks: The camera intrinsics. [C, 3, 3]
         width: The width of the image.
@@ -1146,11 +1155,13 @@ def rasterization_2dgs(
         None. Shape [C, height, width, 3], squeezed to [height, width, 3] for C=1.
 
         **render_distort**: Weighted L1 depth distortion in depth modes.
-        [C, height, width, 1].
+        [C, height, width, 1]. None with render_mode="RGB".
 
         **render_median**: The rendered median depth. [C, height, width, 1].
+        None with render_mode="RGB".
 
         **meta**: A dictionary of intermediate results of the rasterization.
+        Its `render_distort` is None with render_mode="RGB".
 
     Examples:
 
@@ -1175,8 +1186,8 @@ def rasterization_2dgs(
         torch.Size([1, 200, 300, 3]) torch.Size([1, 200, 300, 1])
         >>> print(normals.shape, surf_normals)
         torch.Size([1, 200, 300, 3]) None
-        >>> print (distort.shape, median_depth.shape)
-        torch.Size([1, 200, 300, 1]) torch.Size([1, 200, 300, 1])
+        >>> print (distort, median_depth)  # no depth in render_mode="RGB"
+        None None
         >>> print (meta.keys())
         dict_keys(['camera_ids', 'gaussian_ids', 'radii', 'means2d', 'depths', 'ray_transforms',
         'opacities', 'normals', 'tile_width', 'tile_height', 'tiles_per_gauss', 'isect_ids',
@@ -1334,6 +1345,11 @@ def rasterization_2dgs(
         distloss=distloss,
         forward=rasterize_forward,
     )
+    if render_mode == "RGB":
+        # The rasterizer reads the depth from the last channel, here a colour:
+        # the distortion and the median are no depths.
+        render_distort = None
+        render_median = None
     render_normals_from_depth = None
     if render_mode in ["ED", "RGB+ED"]:
         # normalize the accumulated depth to get the expected depth
